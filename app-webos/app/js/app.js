@@ -56,6 +56,7 @@
     var liveFeedList = [];
     var loginPollTimer = null;
     var toastTimer = null;
+    var lastFeedLoadedAt = 0;
 
     function loadJson(key, fallback) {
         try {
@@ -749,8 +750,8 @@
         setActiveNav(route);
         document.getElementById('main-content').scrollTop = 0;
 
-        if (route === 'home') renderHome();
-        else if (route === 'following') renderFollowing();
+        if (route === 'home') { lastFeedLoadedAt = Date.now(); renderHome(); }
+        else if (route === 'following') { lastFeedLoadedAt = Date.now(); renderFollowing(); }
         else if (route === 'browse') renderBrowse();
         else if (route === 'category') renderCategory(params);
         else if (route === 'search') renderSearch();
@@ -807,12 +808,39 @@
             if (st) st.textContent = err ? 'Proxy offline (check service)' : 'Engine ready';
             navigate('home', null, false);
         });
+
+        // Refresh stale Home/Following lists when the TV wakes or every 2 minutes
+        document.addEventListener('visibilitychange', function () {
+            if (!document.hidden && !global.PureTvPlayer.isOpen()) {
+                refreshFeedIfStale(45000);
+            }
+        });
+        setInterval(function () {
+            if (!document.hidden && !global.PureTvPlayer.isOpen()) {
+                refreshFeedIfStale(120000);
+            }
+        }, 60000);
+    }
+
+    function refreshFeedIfStale(maxAgeMs) {
+        if (currentRoute !== 'home' && currentRoute !== 'following') return;
+        if (Date.now() - lastFeedLoadedAt < maxAgeMs) return;
+        navigate(currentRoute, null, false);
+    }
+
+    function onPlayerClosed() {
+        if ((currentRoute === 'home' || currentRoute === 'following') && (Date.now() - lastFeedLoadedAt > 45000)) {
+            navigate(currentRoute, null, false);
+        } else {
+            global.PureTvNav.focusFirst(document.getElementById('screen-container'));
+        }
     }
 
     global.PureTvApp = {
         navigate: navigate,
         openChannel: function (login) { navigate('channel', { login: login }); },
         handleBack: handleBack,
+        onPlayerClosed: onPlayerClosed,
         flipChannel: flipChannel,
         toast: toast,
         getSetting: function (k) { return settings[k]; },

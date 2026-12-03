@@ -219,6 +219,11 @@ function resolveMasterPlaylist(channelLogin, oauthToken, playerType, timeoutMs, 
         var masterUrl = buildLiveMasterUrl(channelLogin, tok);
         fetchUrl(masterUrl, { timeout: timeoutMs || 8000 }, function (uErr, uRes) {
             if (uErr) return callback(uErr);
+            if (uRes.status === 404) {
+                var offErr = new Error('Channel is offline');
+                offErr.statusCode = 404;
+                return callback(offErr);
+            }
             if (uRes.status < 200 || uRes.status >= 300) {
                 return callback(new Error('Usher HTTP ' + uRes.status + ': ' + (uRes.body || '').substring(0, 160)));
             }
@@ -637,8 +642,13 @@ function createProxyServer(options) {
             var adBlockOn = q.adBlock !== '0';
             var lowLatency = q.lowLatency === '1';
 
-            return resolveMasterPlaylist(channel, q.token || null, PRIMARY_PLAYER_TYPE, 10000, function (err, master) {
-                if (err) return sendJson(res, 502, { error: err.message });
+            // Always mint PlaybackAccessToken anonymously (matches core/PlaybackTokenMintAnonymityTest):
+            // sending a third-party app OAuth token with Twitch's web GQL Client-ID causes rejections.
+            return resolveMasterPlaylist(channel, null, PRIMARY_PLAYER_TYPE, 10000, function (err, master) {
+                if (err) {
+                    var status = err.statusCode === 404 ? 404 : 502;
+                    return sendJson(res, status, { error: err.message });
+                }
                 var sid = 's' + (sidCounter++) + '_' + Date.now();
                 sessions[sid] = {
                     sid: sid,

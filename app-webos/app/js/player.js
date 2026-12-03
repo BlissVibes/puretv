@@ -420,17 +420,18 @@
         updateAdBlockPill(adBlockOn ? 'UNKNOWN' : 'DISABLED');
         showStatus('Resolving ad-free stream...');
 
-        var auth = global.PureTvApp.getAuth();
         global.PureTvApi.openLiveStream({
             channel: stream.userLogin,
-            token: auth ? auth.token : null,
             adBlock: adBlockOn,
             lowLatency: ll
         }, function (err, res) {
             if (!state.open || state.channel !== stream.userLogin) return;
             if (err) {
                 updateAdBlockPill('AD_BLOCK_OFF');
-                showStatus('Failed to open stream: ' + err.message);
+                var isOffline = err.message && (err.message.indexOf('404') !== -1 || err.message.toLowerCase().indexOf('offline') !== -1);
+                showStatus(isOffline
+                    ? ((stream.userName || stream.userLogin) + ' is offline right now. Press Back to refresh.')
+                    : ('Failed to open stream: ' + err.message));
                 showBars(false);
                 return;
             }
@@ -509,7 +510,11 @@
         el('player-overlay').classList.add('hidden');
         global.PureTvNav.setScope(null);
         global.PureTvNav.setKeyHandler(null);
-        global.PureTvNav.focusFirst(el('screen-container'));
+        if (global.PureTvApp && global.PureTvApp.onPlayerClosed) {
+            global.PureTvApp.onPlayerClosed();
+        } else {
+            global.PureTvNav.focusFirst(el('screen-container'));
+        }
     }
 
     bindStaticEvents();

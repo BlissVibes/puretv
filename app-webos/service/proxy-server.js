@@ -1,0 +1,829 @@
+'use strict';
+
+var http = require('http');
+var https = require('https');
+var url = require('url');
+var querystring = require('querystring');
+var zlib = require('zlib');
+var adblock = require('./adblock');
+
+var CLIENT_ID = '0d3t2yyq8nxwbspxvxms81jcgq46l0';
+var GQL_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
+var GQL_ENDPOINT = 'https://gql.twitch.tv/gql';
+var HELIX_BASE = 'https://api.twitch.tv/helix';
+var AUTH_BASE = 'https://id.twitch.tv/oauth2';
+var USHER_BASE = 'https://usher.ttvnw.net/api/channel/hls';
+var USHER_VOD_BASE = 'https://usher.ttvnw.net/vod';
+
+var PRIMARY_PLAYER_TYPE = 'popout';
+var BACKUP_PLAYER_TYPES = ['embed', 'site'];
+var BACKUP_CACHE_TTL_MS = 90000;
+var BACKUP_FAIL_BACKOFF_MS = 15000;
+var BACKUP_TIMEOUT_MS = 4000;
+
+var PLAYBACK_ACCESS_TOKEN_QUERY =
+    'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) { ' +
+    'streamPlaybackAccessToken(channelName: $login, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) { value signature __typename } ' +
+    'videoPlaybackAccessToken(id: $vodID, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isVod) { value signature __typename } }';
+
+// ---- HTTP/HTTPS request helper (Node 6+ compatible, handles gzip/redirects) --
+
+function fetchUrl(targetUrl, options, callback) {
+    if (typeof options === 'function') {
+        callback = options;
+        options = {};
+    }
+    options = options || {};
+    var redirectsLeft = typeof options.redirects === 'number' ? options.redirects : 3;
+    var parsed = url.parse(targetUrl);
+    var isHttps = parsed.protocol === 'https:';
+    var mod = isHttps ? https : http;
+    var method = options.method || 'GET';
+    var headers = {};
+    if (options.headers) {
+        var keys = Object.keys(options.headers);
+        for (var i = 0; i < keys.length; i++) {
+            headers[keys[i]] = options.headers[keys[i]];
+        }
+    }
+    if (!headers['Accept-Encoding']) headers['Accept-Encoding'] = 'gzip, deflate';
+    if (!headers['User-Agent']) headers['User-Agent'] = 'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36';
+
+    var bodyBuf = null;
+    if (options.body !== undefined && options.body !== null) {
+        bodyBuf = Buffer.isBuffer(options.body) ? options.body : new Buffer(String(options.body), 'utf8');
+        headers['Content-Length'] = bodyBuf.length;
+    }
+
+    var reqOpts = {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (isHttps ? 443 : 80),
+        path: parsed.path,
+        method: method,
+        headers: headers
+    };
+
+    var done = false;
+    function finish(err, res) {
+        if (done) return;
+        done = true;
+        callback(err, res);
+    }
+
+    var req = mod.request(reqOpts, function (res) {
+        var status = res.statusCode || 0;
+        if ((status === 301 || status === 302 || status === 303 || status === 307 || status === 308) &&
+            res.headers.location && redirectsLeft > 0) {
+            res.resume();
+            var nextUrl = url.resolve(targetUrl, res.headers.location);
+            var nextOpts = {
+                method: status === 303 ? 'GET' : method,
+                headers: options.headers,
+                body: status === 303 ? null : options.body,
+                timeout: options.timeout,
+                redirects: redirectsLeft - 1
+            };
+            fetchUrl(nextUrl, nextOpts, finish);
+            return;
+        }
+
+        var chunks = [];
+        res.on('data', function (chunk) { chunks.push(chunk); });
+        res.on('end', function () {
+            var rawBuf = Buffer.concat(chunks);
+            var enc = (res.headers['content-encoding'] || '').toLowerCase();
+            function deliver(buf) {
+                finish(null, {
+                    status: status,
+                    headers: res.headers,
+                    body: buf.toString('utf8')
+                });
+            }
+            if (enc === 'gzip') {
+                zlib.gunzip(rawBuf, function (zErr, unzipped) {
+                    deliver(zErr ? rawBuf : unzipped);
+                });
+            } else if (enc === 'deflate') {
+                zlib.inflate(rawBuf, function (zErr, unzipped) {
+                    deliver(zErr ? rawBuf : unzipped);
+                });
+            } else {
+                deliver(rawBuf);
+            }
+        });
+    });
+
+    req.on('error', function (err) {
+        finish(err);
+    });
+
+    var timeoutMs = options.timeout || 10000;
+    req.setTimeout(timeoutMs, function () {
+        req.abort();
+        finish(new Error('Request timed out after ' + timeoutMs + 'ms'));
+    });
+
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+}
+
+// ---- Twitch Playback Token + Usher helpers -----------------------------------
+
+function fetchPlaybackToken(params, callback) {
+    var reqBody = JSON.stringify({
+        operationName: 'PlaybackAccessToken_Template',
+        query: PLAYBACK_ACCESS_TOKEN_QUERY,
+        variables: {
+            isLive: !!params.isLive,
+            login: params.login || '',
+            isVod: !!params.isVod,
+            vodID: params.vodID || '',
+            playerType: params.playerType || PRIMARY_PLAYER_TYPE
+        }
+    });
+    var headers = {
+        'Client-ID': GQL_CLIENT_ID,
+        'Content-Type': 'application/json'
+    };
+    if (params.oauthToken) {
+        headers['Authorization'] = 'OAuth ' + params.oauthToken;
+    }
+
+    fetchUrl(GQL_ENDPOINT, {
+        method: 'POST',
+        headers: headers,
+        body: reqBody,
+        timeout: params.timeout || 8000
+    }, function (err, res) {
+        if (err) return callback(err);
+        if (res.status < 200 || res.status >= 300) {
+            return callback(new Error('GQL token HTTP ' + res.status));
+        }
+        var parsed;
+        try {
+            parsed = JSON.parse(res.body);
+        } catch (e) {
+            return callback(new Error('Invalid GQL token JSON'));
+        }
+        var tok = params.isVod
+            ? (parsed.data && parsed.data.videoPlaybackAccessToken)
+            : (parsed.data && parsed.data.streamPlaybackAccessToken);
+        if (!tok || !tok.value || !tok.signature) {
+            return callback(new Error('No playback token returned'));
+        }
+        callback(null, tok);
+    });
+}
+
+function buildLiveMasterUrl(channelLogin, tok) {
+    var p = Math.floor(100000 + Math.random() * 899999);
+    return USHER_BASE + '/' + encodeURIComponent(channelLogin.toLowerCase()) + '.m3u8' +
+        '?sig=' + encodeURIComponent(tok.signature) +
+        '&token=' + encodeURIComponent(tok.value) +
+        '&allow_source=true' +
+        '&allow_audio_only=true' +
+        '&allow_spectre=false' +
+        '&fast_bread=true' +
+        '&p=' + p +
+        '&player_backend=mediaplayer' +
+        '&playlist_include_framerate=true' +
+        '&reassignments_supported=true' +
+        '&supported_codecs=avc1' +
+        '&transcode_mode=cbr_v1';
+}
+
+function buildVodMasterUrl(vodId, tok) {
+    var p = Math.floor(100000 + Math.random() * 899999);
+    return USHER_VOD_BASE + '/' + encodeURIComponent(vodId) + '.m3u8' +
+        '?nauthsig=' + encodeURIComponent(tok.signature) +
+        '&nauth=' + encodeURIComponent(tok.value) +
+        '&allow_source=true' +
+        '&allow_audio_only=true' +
+        '&p=' + p +
+        '&player_backend=mediaplayer' +
+        '&playlist_include_framerate=true' +
+        '&supported_codecs=avc1';
+}
+
+function resolveMasterPlaylist(channelLogin, oauthToken, playerType, timeoutMs, callback) {
+    fetchPlaybackToken({
+        isLive: true,
+        isVod: false,
+        login: channelLogin.toLowerCase(),
+        playerType: playerType || PRIMARY_PLAYER_TYPE,
+        oauthToken: oauthToken || null,
+        timeout: timeoutMs || 8000
+    }, function (err, tok) {
+        if (err) return callback(err);
+        var masterUrl = buildLiveMasterUrl(channelLogin, tok);
+        fetchUrl(masterUrl, { timeout: timeoutMs || 8000 }, function (uErr, uRes) {
+            if (uErr) return callback(uErr);
+            if (uRes.status < 200 || uRes.status >= 300) {
+                return callback(new Error('Usher HTTP ' + uRes.status + ': ' + (uRes.body || '').substring(0, 160)));
+            }
+            if ((uRes.body || '').trim().indexOf('#EXTM3U') !== 0) {
+                return callback(new Error('Usher returned non-HLS response'));
+            }
+            callback(null, {
+                masterUrl: masterUrl,
+                rawContent: uRes.body,
+                variants: adblock.HlsMasterParser.parseVariants(uRes.body)
+            });
+        });
+    });
+}
+
+// ---- BackupStreamResolver (VAFT backup player-type swap) ---------------------
+
+function BackupStreamResolver() {
+    this.masterCache = {};
+    this.failedAt = {};
+}
+
+BackupStreamResolver.prototype.resolveAdFree = function (channelLogin, resolution, frameRate, callback) {
+    var self = this;
+    var now = Date.now();
+    var idx = 0;
+
+    function tryNext() {
+        if (idx >= BACKUP_PLAYER_TYPES.length) return callback(null, null);
+        var playerType = BACKUP_PLAYER_TYPES[idx++];
+        var key = channelLogin + '|' + playerType;
+
+        self._getMaster(key, channelLogin, playerType, now, function (master) {
+            if (!master) return tryNext();
+            var variantUrl = adblock.HlsMasterParser.selectVariantUrl(master, resolution, frameRate);
+            if (!variantUrl) return tryNext();
+
+            fetchUrl(variantUrl, { timeout: BACKUP_TIMEOUT_MS }, function (err, res) {
+                if (err || res.status < 200 || res.status >= 300 || (res.body || '').trim().indexOf('#EXTM3U') !== 0) {
+                    delete self.masterCache[key];
+                    return tryNext();
+                }
+                if (!adblock.AdMarkers.containsAds(res.body)) {
+                    return callback(null, { playerType: playerType, mediaPlaylist: res.body });
+                }
+                tryNext();
+            });
+        });
+    }
+
+    tryNext();
+};
+
+BackupStreamResolver.prototype._getMaster = function (key, channelLogin, playerType, now, callback) {
+    var self = this;
+    var cached = self.masterCache[key];
+    if (cached && (now - cached.fetchedAt) < BACKUP_CACHE_TTL_MS) {
+        return callback(cached.master);
+    }
+    delete self.masterCache[key];
+
+    var failed = self.failedAt[key];
+    if (failed && (now - failed) < BACKUP_FAIL_BACKOFF_MS) {
+        return callback(null);
+    }
+    delete self.failedAt[key];
+
+    resolveMasterPlaylist(channelLogin, null, playerType, BACKUP_TIMEOUT_MS, function (err, res) {
+        if (err || !res) {
+            self.failedAt[key] = Date.now();
+            return callback(null);
+        }
+        self.masterCache[key] = { master: res.rawContent, fetchedAt: Date.now() };
+        var keys = Object.keys(self.masterCache);
+        if (keys.length > 24) delete self.masterCache[keys[0]];
+        callback(res.rawContent);
+    });
+};
+
+// ---- Emotes cache (7TV, BTTV, FFZ) ------------------------------------------
+
+var globalEmotesCache = null;
+var channelEmotesCache = {};
+
+function fetchJsonSafe(targetUrl, callback) {
+    fetchUrl(targetUrl, { timeout: 5000 }, function (err, res) {
+        if (err || res.status < 200 || res.status >= 300) return callback(null);
+        try {
+            callback(JSON.parse(res.body));
+        } catch (e) {
+            callback(null);
+        }
+    });
+}
+
+function loadGlobalEmotes(callback) {
+    if (globalEmotesCache) return callback(globalEmotesCache);
+    var map = {};
+    var pending = 2;
+    function doneOne() {
+        pending--;
+        if (pending === 0) {
+            globalEmotesCache = map;
+            callback(map);
+        }
+    }
+    fetchJsonSafe('https://api.betterttv.net/3/cached/emotes/global', function (data) {
+        if (Array.isArray(data)) {
+            for (var i = 0; i < data.length; i++) {
+                if (data[i].code && data[i].id) {
+                    map[data[i].code] = 'https://cdn.betterttv.net/emote/' + data[i].id + '/2x';
+                }
+            }
+        }
+        doneOne();
+    });
+    fetchJsonSafe('https://7tv.io/v3/emote-sets/global', function (data) {
+        if (data && Array.isArray(data.emotes)) {
+            for (var i = 0; i < data.emotes.length; i++) {
+                var e = data.emotes[i];
+                if (e.name && e.id) {
+                    map[e.name] = 'https://cdn.7tv.app/emote/' + e.id + '/2x.webp';
+                }
+            }
+        }
+        doneOne();
+    });
+}
+
+function loadChannelEmotes(channelId, channelLogin, callback) {
+    var cacheKey = channelId || channelLogin;
+    if (cacheKey && channelEmotesCache[cacheKey] && (Date.now() - channelEmotesCache[cacheKey].at) < 600000) {
+        return callback(channelEmotesCache[cacheKey].map);
+    }
+    loadGlobalEmotes(function (globals) {
+        var map = {};
+        var gKeys = Object.keys(globals);
+        for (var g = 0; g < gKeys.length; g++) map[gKeys[g]] = globals[gKeys[g]];
+
+        if (!channelId && !channelLogin) return callback(map);
+        var pending = 3;
+        function doneOne() {
+            pending--;
+            if (pending === 0) {
+                if (cacheKey) channelEmotesCache[cacheKey] = { at: Date.now(), map: map };
+                callback(map);
+            }
+        }
+
+        if (channelId) {
+            fetchJsonSafe('https://api.betterttv.net/3/cached/users/twitch/' + encodeURIComponent(channelId), function (data) {
+                if (data) {
+                    var list = [].concat(data.channelEmotes || [], data.sharedEmotes || []);
+                    for (var i = 0; i < list.length; i++) {
+                        if (list[i].code && list[i].id) {
+                            map[list[i].code] = 'https://cdn.betterttv.net/emote/' + list[i].id + '/2x';
+                        }
+                    }
+                }
+                doneOne();
+            });
+            fetchJsonSafe('https://7tv.io/v3/users/twitch/' + encodeURIComponent(channelId), function (data) {
+                var emotes = data && data.emote_set && data.emote_set.emotes;
+                if (Array.isArray(emotes)) {
+                    for (var i = 0; i < emotes.length; i++) {
+                        if (emotes[i].name && emotes[i].id) {
+                            map[emotes[i].name] = 'https://cdn.7tv.app/emote/' + emotes[i].id + '/2x.webp';
+                        }
+                    }
+                }
+                doneOne();
+            });
+        } else {
+            doneOne();
+            doneOne();
+        }
+
+        if (channelLogin) {
+            fetchJsonSafe('https://api.frankerfacez.com/v1/room/' + encodeURIComponent(channelLogin.toLowerCase()), function (data) {
+                if (data && data.sets) {
+                    var setKeys = Object.keys(data.sets);
+                    for (var s = 0; s < setKeys.length; s++) {
+                        var ems = data.sets[setKeys[s]].emoticons || [];
+                        for (var i = 0; i < ems.length; i++) {
+                            var urls = ems[i].urls || {};
+                            var u = urls['2'] || urls['1'] || urls['4'];
+                            if (ems[i].name && u) {
+                                map[ems[i].name] = u.indexOf('//') === 0 ? ('https:' + u) : u;
+                            }
+                        }
+                    }
+                }
+                doneOne();
+            });
+        } else {
+            doneOne();
+        }
+    });
+}
+
+// ---- Live delay estimation from #EXT-X-PROGRAM-DATE-TIME ---------------------
+
+function estimateDelaySeconds(playlist) {
+    if (!playlist) return null;
+    var lines = playlist.split('\n');
+    var lastDateMs = null;
+    var segAfterDate = 0;
+    for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].trim();
+        if (line.indexOf('#EXT-X-PROGRAM-DATE-TIME:') === 0) {
+            var iso = line.substring('#EXT-X-PROGRAM-DATE-TIME:'.length).trim();
+            var ms = Date.parse(iso);
+            if (!isNaN(ms)) {
+                lastDateMs = ms;
+                segAfterDate = 0;
+            }
+        } else if (lastDateMs !== null && line.indexOf('#EXTINF:') === 0) {
+            var d = parseFloat(line.substring('#EXTINF:'.length));
+            if (!isNaN(d)) segAfterDate += d;
+        }
+    }
+    if (lastDateMs === null) return null;
+    var liveEdgeMs = lastDateMs + segAfterDate * 1000;
+    var diffSec = (Date.now() - liveEdgeMs) / 1000;
+    if (diffSec < 0) diffSec = 0;
+    if (diffSec > 120) return null;
+    return Math.round(diffSec * 10) / 10;
+}
+
+// ---- Local HTTP Proxy Server -------------------------------------------------
+
+function createProxyServer(options) {
+    options = options || {};
+    var sessions = {};
+    var sessionOrder = [];
+    var sidCounter = 1;
+    var backupResolver = new BackupStreamResolver();
+    var timelineNormalizer = new adblock.HlsTimelineNormalizer(32);
+    var serverPort = 0;
+
+    function pruneSessions() {
+        while (sessionOrder.length > 12) {
+            var oldSid = sessionOrder.shift();
+            delete sessions[oldSid];
+        }
+    }
+
+    function sendJson(res, status, obj) {
+        var body = JSON.stringify(obj);
+        res.writeHead(status, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type, Authorization, Client-Id',
+            'Cache-Control': 'no-store'
+        });
+        res.end(body);
+    }
+
+    function sendHls(res, status, content) {
+        res.writeHead(status, {
+            'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type, Authorization, Client-Id',
+            'Cache-Control': 'no-store, no-cache, must-revalidate'
+        });
+        res.end(content);
+    }
+
+    function readBody(req, callback) {
+        var chunks = [];
+        req.on('data', function (c) { chunks.push(c); });
+        req.on('end', function () {
+            callback(Buffer.concat(chunks).toString('utf8'));
+        });
+    }
+
+    function rewriteMasterForLocal(rawMaster, sid, hostBase, audioOnly) {
+        var filtered = adblock.HlsMasterParser.forPlayback(rawMaster, audioOnly);
+        var lines = filtered.replace(/\r\n/g, '\n').split('\n');
+        var session = sessions[sid];
+        var urlToIndex = {};
+        for (var v = 0; v < session.variants.length; v++) {
+            urlToIndex[session.variants[v].url] = v;
+        }
+        var out = [];
+        for (var i = 0; i < lines.length; i++) {
+            var line = lines[i];
+            if (line.indexOf('#EXT-X-STREAM-INF') === 0 && i + 1 < lines.length) {
+                out.push(line);
+                var origUrl = lines[i + 1].trim();
+                var vIdx = urlToIndex.hasOwnProperty(origUrl) ? urlToIndex[origUrl] : -1;
+                if (vIdx >= 0) {
+                    out.push(hostBase + '/stream/variant.m3u8?sid=' + encodeURIComponent(sid) + '&v=' + vIdx);
+                } else {
+                    out.push(origUrl);
+                }
+                i++;
+            } else {
+                out.push(line);
+            }
+        }
+        return out.join('\n');
+    }
+
+    var server = http.createServer(function (req, res) {
+        if (req.method === 'OPTIONS') {
+            res.writeHead(204, {
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+                'Access-Control-Allow-Headers': 'Content-Type, Authorization, Client-Id'
+            });
+            res.end();
+            return;
+        }
+
+        var parsed = url.parse(req.url, true);
+        var pathname = parsed.pathname;
+        var q = parsed.query || {};
+        var hostBase = 'http://127.0.0.1:' + serverPort;
+
+        if (pathname === '/health') {
+            return sendJson(res, 200, { ok: true, port: serverPort, version: '1.18.0' });
+        }
+
+        // ---- GQL Proxy ----
+        if (pathname === '/api/gql' && req.method === 'POST') {
+            return readBody(req, function (body) {
+                var headers = {
+                    'Client-ID': GQL_CLIENT_ID,
+                    'Content-Type': 'application/json'
+                };
+                if (req.headers.authorization) {
+                    headers['Authorization'] = req.headers.authorization;
+                }
+                fetchUrl(GQL_ENDPOINT, {
+                    method: 'POST',
+                    headers: headers,
+                    body: body,
+                    timeout: 12000
+                }, function (err, up) {
+                    if (err) return sendJson(res, 502, { error: err.message });
+                    res.writeHead(up.status, {
+                        'Content-Type': 'application/json; charset=utf-8',
+                        'Access-Control-Allow-Origin': '*'
+                    });
+                    res.end(up.body);
+                });
+            });
+        }
+
+        // ---- Helix Proxy ----
+        if (pathname === '/api/helix' && req.method === 'POST') {
+            return readBody(req, function (body) {
+                var payload;
+                try { payload = JSON.parse(body); } catch (e) { return sendJson(res, 400, { error: 'Bad JSON' }); }
+                var helixPath = payload.path || '';
+                if (helixPath.indexOf('/') !== 0) helixPath = '/' + helixPath;
+                var target = HELIX_BASE + helixPath;
+                if (payload.query) {
+                    target += (target.indexOf('?') === -1 ? '?' : '&') + payload.query;
+                }
+                var headers = { 'Client-Id': CLIENT_ID };
+                if (payload.token) headers['Authorization'] = 'Bearer ' + payload.token;
+                fetchUrl(target, { method: 'GET', headers: headers, timeout: 12000 }, function (err, up) {
+                    if (err) return sendJson(res, 502, { error: err.message });
+                    res.writeHead(up.status, {
+                        'Content-Type': 'application/json; charset=utf-8',
+                        'Access-Control-Allow-Origin': '*'
+                    });
+                    res.end(up.body);
+                });
+            });
+        }
+
+        // ---- Twitch Device OAuth Proxy ----
+        if (pathname === '/api/oauth' && req.method === 'POST') {
+            return readBody(req, function (body) {
+                var payload;
+                try { payload = JSON.parse(body); } catch (e) { return sendJson(res, 400, { error: 'Bad JSON' }); }
+                var ep = payload.endpoint || '/device';
+                if (ep !== '/device' && ep !== '/token') {
+                    return sendJson(res, 400, { error: 'Unsupported oauth endpoint' });
+                }
+                var form = payload.form || {};
+                if (!form.client_id) form.client_id = CLIENT_ID;
+                var encoded = querystring.stringify(form);
+                fetchUrl(AUTH_BASE + ep, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: encoded,
+                    timeout: 12000
+                }, function (err, up) {
+                    if (err) return sendJson(res, 502, { error: err.message });
+                    res.writeHead(up.status, {
+                        'Content-Type': 'application/json; charset=utf-8',
+                        'Access-Control-Allow-Origin': '*'
+                    });
+                    res.end(up.body);
+                });
+            });
+        }
+
+        // ---- Emotes Proxy ----
+        if (pathname === '/api/emotes' && req.method === 'GET') {
+            return loadChannelEmotes(q.channelId || '', q.channelLogin || '', function (map) {
+                sendJson(res, 200, { emotes: map });
+            });
+        }
+
+        // ---- Open Live Stream Session ----
+        if (pathname === '/stream/open' && req.method === 'GET') {
+            var channel = (q.channel || '').trim().toLowerCase();
+            if (!channel) return sendJson(res, 400, { error: 'Missing channel' });
+            var adBlockOn = q.adBlock !== '0';
+            var lowLatency = q.lowLatency === '1';
+
+            return resolveMasterPlaylist(channel, q.token || null, PRIMARY_PLAYER_TYPE, 10000, function (err, master) {
+                if (err) return sendJson(res, 502, { error: err.message });
+                var sid = 's' + (sidCounter++) + '_' + Date.now();
+                sessions[sid] = {
+                    sid: sid,
+                    channel: channel,
+                    rawMaster: master.rawContent,
+                    variants: master.variants,
+                    adBlock: adBlockOn,
+                    lowLatency: lowLatency,
+                    adBlockStatus: adBlockOn ? 'UNKNOWN' : 'DISABLED',
+                    strategy: 'CLEAN',
+                    adSegmentsRemoved: 0,
+                    delaySec: null
+                };
+                sessionOrder.push(sid);
+                pruneSessions();
+
+                var variantList = [];
+                for (var i = 0; i < master.variants.length; i++) {
+                    var v = master.variants[i];
+                    variantList.push({
+                        index: i,
+                        key: v.key,
+                        label: v.label,
+                        resolution: v.resolution,
+                        frameRate: v.frameRate,
+                        bandwidth: v.bandwidth,
+                        isAudioOnly: v.isAudioOnly,
+                        url: hostBase + '/stream/variant.m3u8?sid=' + encodeURIComponent(sid) + '&v=' + i + '&single=1'
+                    });
+                }
+
+                sendJson(res, 200, {
+                    sid: sid,
+                    channel: channel,
+                    masterUrl: hostBase + '/stream/master.m3u8?sid=' + encodeURIComponent(sid),
+                    variants: variantList,
+                    adBlockStatus: sessions[sid].adBlockStatus
+                });
+            });
+        }
+
+        // ---- Serve Rewritten Master Playlist ----
+        if (pathname === '/stream/master.m3u8' && req.method === 'GET') {
+            var sMaster = sessions[q.sid];
+            if (!sMaster) return sendJson(res, 404, { error: 'Unknown stream session' });
+            var audioOnly = q.audioOnly === '1';
+            var body = rewriteMasterForLocal(sMaster.rawMaster, q.sid, hostBase, audioOnly);
+            return sendHls(res, 200, body);
+        }
+
+        // ---- Serve Ad-Blocked Media Playlist ----
+        if (pathname === '/stream/variant.m3u8' && req.method === 'GET') {
+            var session = sessions[q.sid];
+            if (!session) return sendJson(res, 404, { error: 'Unknown stream session' });
+            var vIdx = parseInt(q.v, 10);
+            var variant = session.variants[vIdx];
+            if (!variant) return sendJson(res, 404, { error: 'Unknown variant' });
+            var singleRendition = q.single === '1';
+
+            return fetchUrl(variant.url, { timeout: 8000 }, function (err, up) {
+                if (err || up.status < 200 || up.status >= 300) {
+                    session.adBlockStatus = 'AD_BLOCK_OFF';
+                    return res.writeHead(up ? up.status : 502) || res.end('Upstream variant error');
+                }
+                var raw = up.body;
+
+                if (!session.adBlock) {
+                    session.adBlockStatus = 'DISABLED';
+                    session.delaySec = estimateDelaySeconds(raw);
+                    return sendHls(res, 200, raw);
+                }
+
+                function finalize(playlistContent, strategy, status, removedCount) {
+                    var norm = timelineNormalizer.normalize(variant.url, playlistContent);
+                    session.adBlockStatus = status;
+                    session.strategy = strategy;
+                    if (removedCount) session.adSegmentsRemoved += removedCount;
+                    var delay = estimateDelaySeconds(norm.content);
+                    if (delay !== null) session.delaySec = delay;
+                    sendHls(res, 200, norm.content);
+                }
+
+                if (!adblock.AdMarkers.containsAds(raw)) {
+                    var cleanContent = session.lowLatency
+                        ? adblock.TwitchPrefetch.liveEdge(raw, singleRendition)
+                        : raw;
+                    return finalize(cleanContent, 'CLEAN', 'AD_BLOCKED', 0);
+                }
+
+                // Ad detected! Strategy 1: VAFT backup player-type swap
+                backupResolver.resolveAdFree(
+                    session.channel,
+                    variant.resolution,
+                    variant.frameRate,
+                    function (bErr, backup) {
+                        if (!bErr && backup && backup.mediaPlaylist) {
+                            var swapped = session.lowLatency
+                                ? adblock.TwitchPrefetch.liveEdge(backup.mediaPlaylist, singleRendition)
+                                : backup.mediaPlaylist;
+                            return finalize(swapped, 'BACKUP:' + backup.playerType, 'AD_BLOCKED', 0);
+                        }
+                        // Strategy 2: Strip ad pod locally
+                        try {
+                            var filtered = adblock.ManifestRewriter.filterPlaylist(raw);
+                            var stripped = adblock.TwitchPrefetch.strip(filtered.content);
+                            var st = filtered.containedAds ? 'AD_FILTERED' : 'AD_BLOCKED';
+                            return finalize(stripped, 'STRIP', st, filtered.adSegmentsRemoved);
+                        } catch (stripErr) {
+                            return finalize(adblock.TwitchPrefetch.strip(raw), 'FAILED', 'AD_BLOCK_OFF', 0);
+                        }
+                    }
+                );
+            });
+        }
+
+        // ---- Stream Status (for ad-block pill & live delay) ----
+        if (pathname === '/stream/status' && req.method === 'GET') {
+            var stSession = sessions[q.sid];
+            if (!stSession) return sendJson(res, 404, { error: 'Unknown stream session' });
+            return sendJson(res, 200, {
+                adBlockStatus: stSession.adBlockStatus,
+                strategy: stSession.strategy,
+                delaySec: stSession.delaySec,
+                adSegmentsRemoved: stSession.adSegmentsRemoved
+            });
+        }
+
+        // ---- Open VOD ----
+        if (pathname === '/vod/open' && req.method === 'GET') {
+            var vodId = (q.vodId || '').replace(/[^0-9]/g, '');
+            if (!vodId) return sendJson(res, 400, { error: 'Missing vodId' });
+            return fetchPlaybackToken({
+                isLive: false,
+                isVod: true,
+                vodID: vodId,
+                playerType: 'site',
+                oauthToken: q.token || null,
+                timeout: 10000
+            }, function (err, tok) {
+                if (err) return sendJson(res, 502, { error: err.message });
+                var vodMasterUrl = buildVodMasterUrl(vodId, tok);
+                fetchUrl(vodMasterUrl, { timeout: 10000 }, function (uErr, uRes) {
+                    if (uErr || uRes.status < 200 || uRes.status >= 300) {
+                        return sendJson(res, 502, { error: 'VOD playlist unavailable' });
+                    }
+                    var variants = adblock.HlsMasterParser.parseVariants(uRes.body);
+                    sendJson(res, 200, {
+                        vodId: vodId,
+                        masterUrl: vodMasterUrl,
+                        variants: variants
+                    });
+                });
+            });
+        }
+
+        sendJson(res, 404, { error: 'Not found' });
+    });
+
+    return {
+        start: function (preferredPort, callback) {
+            var portToTry = typeof preferredPort === 'number' ? preferredPort : 19847;
+            server.once('error', function (err) {
+                if (err.code === 'EADDRINUSE' && portToTry !== 0) {
+                    server.listen(0, '127.0.0.1', function () {
+                        serverPort = server.address().port;
+                        if (callback) callback(null, serverPort);
+                    });
+                } else {
+                    if (callback) callback(err);
+                }
+            });
+            server.listen(portToTry, '127.0.0.1', function () {
+                serverPort = server.address().port;
+                if (callback) callback(null, serverPort);
+            });
+        },
+        stop: function (callback) {
+            server.close(callback);
+        },
+        getPort: function () {
+            return serverPort;
+        }
+    };
+}
+
+module.exports = {
+    createProxyServer: createProxyServer
+};

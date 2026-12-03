@@ -75,3 +75,6 @@ vaft.user.js
 
 # Subagent git worktrees (Claude Code). Separate checkouts, never part of this one.
 /.claude/worktrees/
+
+# LG webOS packaged builds (published as GitHub release assets, not committed).
+/app-webos/dist/

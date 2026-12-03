@@ -1,0 +1,18 @@
+{
+  "id": "com.puretv.twitch.webos",
+  "version": "1.18.0",
+  "vendor": "PureTV",
+  "type": "web",
+  "main": "index.html",
+  "title": "PureTV",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "iconColor": "#141218",
+  "bgColor": "#0F0D13",
+  "splashBackground": "splashBackground.png",
+  "resolution": "1920x1080",
+  "disableBackHistoryAPI": true,
+  "handlesRelaunch": true,
+  "supportGIP": false,
+  "requiredACG": []
+}

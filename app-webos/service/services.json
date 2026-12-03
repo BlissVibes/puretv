@@ -1,0 +1,9 @@
+{
+  "id": "com.puretv.twitch.webos.service",
+  "description": "PureTV Local Ad-Block and Twitch API Proxy Service",
+  "services": [
+    {
+      "name": "com.puretv.twitch.webos.service"
+    }
+  ]
+}

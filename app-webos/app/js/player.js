@@ -1,0 +1,524 @@
+/* PureTV Fullscreen Video Player for LG webOS (ES5 compatible)
+ * Uses LG webOS hardware-accelerated <video> HLS pipeline via local ad-block proxy.
+ */
+(function (global) {
+    'use strict';
+
+    var state = {
+        open: false,
+        isVod: false,
+        channel: null,
+        streamInfo: null,
+        sid: null,
+        masterUrl: null,
+        variants: [],
+        selectedQuality: 'auto', // 'auto' or variant index
+        chatOpen: false,
+        barsVisible: true,
+        qualityModalOpen: false,
+        barsTimer: null,
+        statusTimer: null,
+        lastRightAt: 0,
+        wasPausedLive: false
+    };
+
+    function el(id) { return document.getElementById(id); }
+
+    function formatViewers(n) {
+        if (!n) return '';
+        if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'K viewers';
+        return n + ' viewers';
+    }
+
+    function showStatus(text) {
+        var box = el('player-center-status');
+        var lbl = el('player-status-text');
+        if (lbl) lbl.textContent = text || 'Loading...';
+        if (box) box.classList.remove('hidden');
+    }
+
+    function hideStatus() {
+        var box = el('player-center-status');
+        if (box) box.classList.add('hidden');
+    }
+
+    function showBars(autoHide) {
+        var overlay = el('player-overlay');
+        if (!overlay) return;
+        state.barsVisible = true;
+        overlay.classList.remove('bars-hidden');
+        if (state.barsTimer) clearTimeout(state.barsTimer);
+        if (autoHide !== false && !state.qualityModalOpen) {
+            state.barsTimer = setTimeout(function () {
+                if (state.open && !state.qualityModalOpen) hideBars();
+            }, 5000);
+        }
+    }
+
+    function hideBars() {
+        var overlay = el('player-overlay');
+        if (!overlay) return;
+        state.barsVisible = false;
+        overlay.classList.add('bars-hidden');
+        if (state.barsTimer) { clearTimeout(state.barsTimer); state.barsTimer = null; }
+    }
+
+    function updateAdBlockPill(status) {
+        var pill = el('player-adblock-pill');
+        if (!pill) return;
+        pill.className = 'adblock-pill';
+        if (status === 'AD_BLOCKED') {
+            pill.classList.add('status-ok');
+            pill.textContent = 'AD BLOCKED';
+        } else if (status === 'AD_FILTERED') {
+            pill.classList.add('status-warn');
+            pill.textContent = 'AD FILTERED';
+        } else if (status === 'AD_BLOCK_OFF') {
+            pill.classList.add('status-err');
+            pill.textContent = 'AD BLOCK OFF';
+        } else if (status === 'DISABLED') {
+            pill.classList.add('status-unknown');
+            pill.textContent = 'AD BLOCK OFF';
+        } else {
+            pill.classList.add('status-unknown');
+            pill.textContent = 'CHECKING';
+        }
+    }
+
+    function updateDelayBadge(delaySec) {
+        var badge = el('player-delay-badge');
+        if (!badge) return;
+        var showDelay = global.PureTvApp.getSetting('showDelay');
+        if (!state.isVod && showDelay && typeof delaySec === 'number') {
+            badge.textContent = delaySec.toFixed(1) + 's';
+            badge.classList.remove('hidden');
+        } else {
+            badge.classList.add('hidden');
+        }
+    }
+
+    function startStatusPolling() {
+        stopStatusPolling();
+        if (!state.sid || state.isVod) return;
+        state.statusTimer = setInterval(function () {
+            if (!state.open || !state.sid) return;
+            global.PureTvApi.getStreamStatus(state.sid, function (err, st) {
+                if (err || !st) return;
+                updateAdBlockPill(st.adBlockStatus);
+                updateDelayBadge(st.delaySec);
+            });
+        }, 2500);
+    }
+
+    function stopStatusPolling() {
+        if (state.statusTimer) { clearInterval(state.statusTimer); state.statusTimer = null; }
+    }
+
+    function playUrl(hlsUrl) {
+        var video = el('video-element');
+        if (!video) return;
+        showStatus('Buffering stream...');
+        try {
+            video.pause();
+            video.removeAttribute('src');
+            video.load();
+        } catch (e) {}
+
+        video.src = hlsUrl;
+        video.load();
+        var playPromise = video.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch(function () {});
+        }
+    }
+
+    function applyQuality(choice) {
+        state.selectedQuality = choice;
+        var badge = el('player-quality-badge');
+        if (choice === 'auto') {
+            if (badge) badge.textContent = 'Auto';
+            playUrl(state.masterUrl);
+        } else {
+            var v = state.variants[choice];
+            if (v) {
+                if (badge) badge.textContent = v.label;
+                playUrl(v.url);
+            }
+        }
+    }
+
+    function cycleQuality(step) {
+        if (state.variants.length === 0) return;
+        var idx = state.selectedQuality === 'auto' ? -1 : state.selectedQuality;
+        idx += step;
+        if (idx < -1) idx = state.variants.length - 1;
+        if (idx >= state.variants.length) idx = -1;
+        applyQuality(idx === -1 ? 'auto' : idx);
+        var label = idx === -1 ? 'Auto' : state.variants[idx].label;
+        global.PureTvApp.toast('Quality: ' + label);
+        showBars(true);
+    }
+
+    function toggleChat() {
+        if (state.chatOpen && global.PureTvChat.isPaused()) global.PureTvChat.resume();
+        setChatOpen(!state.chatOpen);
+    }
+
+    function setChatOpen(open) {
+        state.chatOpen = open;
+        var panel = el('chat-panel');
+        var btn = el('btn-toggle-chat');
+        if (panel) {
+            if (state.chatOpen) panel.classList.remove('hidden');
+            else panel.classList.add('hidden');
+        }
+        if (btn) {
+            if (state.chatOpen) btn.classList.add('active');
+            else btn.classList.remove('active');
+        }
+        global.PureTvApp.setSetting('chatOpen', state.chatOpen);
+    }
+
+    var DOUBLE_PRESS_MS = 450;
+
+    function enterChatFocus() {
+        if (state.isVod) return;
+        if (!state.chatOpen) setChatOpen(true);
+        hideBars();
+        global.PureTvChat.pause();
+    }
+
+    function exitChatFocus() {
+        global.PureTvChat.resume();
+    }
+
+    function togglePlayPause() {
+        var video = el('video-element');
+        var btn = el('btn-play-pause');
+        if (!video) return;
+        if (video.paused) {
+            // Mirror macos branch: unpausing a live stream rejoins at the live edge
+            if (!state.isVod && state.wasPausedLive) {
+                state.wasPausedLive = false;
+                rejoinLive();
+            } else {
+                video.play();
+            }
+            if (btn) btn.textContent = 'Pause';
+        } else {
+            video.pause();
+            if (!state.isVod) state.wasPausedLive = true;
+            if (btn) btn.textContent = 'Play';
+        }
+        showBars(true);
+    }
+
+    function rejoinLive() {
+        if (state.isVod) return;
+        var url = state.selectedQuality === 'auto'
+            ? state.masterUrl
+            : (state.variants[state.selectedQuality] && state.variants[state.selectedQuality].url);
+        if (url) {
+            playUrl(url + (url.indexOf('?') === -1 ? '?' : '&') + '_r=' + Date.now());
+            global.PureTvApp.toast('Rejoined at live edge');
+        }
+    }
+
+    function openQualityModal() {
+        var modal = el('quality-modal');
+        var list = el('quality-list');
+        if (!modal || !list) return;
+        state.qualityModalOpen = true;
+        list.innerHTML = '';
+
+        function makeOption(label, value) {
+            var btn = document.createElement('button');
+            btn.className = 'player-modal-item focusable' + (state.selectedQuality === value ? ' active' : '');
+            btn.textContent = label;
+            btn.onclick = function () {
+                closeQualityModal();
+                applyQuality(value);
+                showBars(true);
+            };
+            list.appendChild(btn);
+        }
+
+        makeOption('Auto (Recommended)', 'auto');
+        for (var i = 0; i < state.variants.length; i++) {
+            makeOption(state.variants[i].label, i);
+        }
+
+        modal.classList.remove('hidden');
+        global.PureTvNav.setScope(modal);
+        global.PureTvNav.focusFirst(modal);
+    }
+
+    function closeQualityModal() {
+        var modal = el('quality-modal');
+        if (modal) modal.classList.add('hidden');
+        state.qualityModalOpen = false;
+        global.PureTvNav.setScope(el('player-overlay'));
+        global.PureTvNav.focus(el('btn-quality'));
+    }
+
+    function handlePlayerKey(code, evt) {
+        var K = global.PureTvNav.KEYS;
+        if (!state.open) return false;
+
+        if (state.qualityModalOpen) {
+            if (code === K.BACK_WEBOS || code === K.ESCAPE || code === K.BACKSPACE) {
+                closeQualityModal();
+                return true;
+            }
+            return false; // Let spatial-nav move inside modal
+        }
+
+        if (code === K.BACK_WEBOS || code === K.ESCAPE || code === K.BACKSPACE) {
+            if (global.PureTvChat.isPaused()) {
+                exitChatFocus();
+            } else if (state.barsVisible) {
+                hideBars();
+            } else {
+                closePlayer();
+            }
+            return true;
+        }
+
+        // Chat focus mode: chat is frozen and Up/Down walk through messages.
+        if (global.PureTvChat.isPaused()) {
+            if (code === K.UP) { global.PureTvChat.moveSelection(-1); return true; }
+            if (code === K.DOWN) { global.PureTvChat.moveSelection(1); return true; }
+            if (code === K.CH_UP) { global.PureTvChat.moveSelection(-8); return true; }
+            if (code === K.CH_DOWN) { global.PureTvChat.moveSelection(8); return true; }
+            if (code === K.LEFT || code === K.ENTER) { exitChatFocus(); return true; }
+            if (code === K.RIGHT) return true;
+        }
+
+        if (code === K.RED) { toggleChat(); return true; }
+        if (code === K.GREEN) { showBars(false); openQualityModal(); return true; }
+        if (code === K.YELLOW) {
+            var nextLL = !global.PureTvApp.getSetting('lowLatency');
+            global.PureTvApp.setSetting('lowLatency', nextLL);
+            global.PureTvApp.toast('Low Latency: ' + (nextLL ? 'On' : 'Off'));
+            if (!state.isVod && state.streamInfo) openLive(state.streamInfo);
+            return true;
+        }
+        if (code === K.PLAY || code === K.PAUSE || code === K.PLAY_PAUSE) {
+            togglePlayPause();
+            return true;
+        }
+        if (code === K.STOP) { closePlayer(); return true; }
+        if (code === K.FF) { cycleQuality(1); return true; }
+        if (code === K.RW) { cycleQuality(-1); return true; }
+        if (code === K.CH_UP) { global.PureTvApp.flipChannel(1); return true; }
+        if (code === K.CH_DOWN) { global.PureTvApp.flipChannel(-1); return true; }
+
+        if (!state.barsVisible) {
+            if (code === K.RIGHT) {
+                if (evt && evt.repeat) return true; // a held key is not a double-tap
+                var now = Date.now();
+                if (now - state.lastRightAt < DOUBLE_PRESS_MS) {
+                    state.lastRightAt = 0;
+                    enterChatFocus();
+                } else {
+                    state.lastRightAt = now;
+                    toggleChat();
+                }
+                return true;
+            }
+            if (code === K.LEFT) {
+                state.lastRightAt = 0;
+                toggleChat();
+                return true;
+            }
+            if (code === K.ENTER || code === K.UP || code === K.DOWN) {
+                showBars(true);
+                global.PureTvNav.focus(el('btn-play-pause'));
+                return true;
+            }
+        } else {
+            showBars(true);
+        }
+
+        return false;
+    }
+
+    function bindStaticEvents() {
+        var video = el('video-element');
+        if (video) {
+            video.addEventListener('playing', function () { hideStatus(); });
+            video.addEventListener('waiting', function () { showStatus('Buffering...'); });
+            video.addEventListener('error', function () {
+                showStatus('Stream playback error. Press OK to retry or change quality.');
+                showBars(false);
+            });
+        }
+        el('btn-play-pause').onclick = togglePlayPause;
+        el('btn-live-edge').onclick = rejoinLive;
+        el('btn-quality').onclick = openQualityModal;
+        el('btn-toggle-chat').onclick = toggleChat;
+        el('btn-low-latency').onclick = function () {
+            var nextLL = !global.PureTvApp.getSetting('lowLatency');
+            global.PureTvApp.setSetting('lowLatency', nextLL);
+            global.PureTvApp.toast('Low Latency: ' + (nextLL ? 'On' : 'Off'));
+            if (!state.isVod && state.streamInfo) openLive(state.streamInfo);
+        };
+        el('btn-channel-info').onclick = function () {
+            var login = state.channel;
+            closePlayer();
+            if (login) global.PureTvApp.openChannel(login);
+        };
+        el('btn-player-back').onclick = closePlayer;
+
+        // Clicking video with LG Magic Remote toggles bars
+        el('video-element').onclick = function () {
+            if (state.barsVisible) hideBars();
+            else showBars(true);
+        };
+    }
+
+    function openLive(stream) {
+        state.open = true;
+        state.isVod = false;
+        state.channel = stream.userLogin;
+        state.streamInfo = stream;
+        state.wasPausedLive = false;
+        state.selectedQuality = 'auto';
+
+        var overlay = el('player-overlay');
+        overlay.classList.remove('hidden');
+        el('player-live-pill').textContent = 'LIVE';
+        el('player-channel-name').textContent = stream.userName || stream.userLogin;
+        el('player-stream-title').textContent = stream.title || '';
+        el('player-viewers').textContent = formatViewers(stream.viewerCount);
+        el('player-quality-badge').textContent = 'Auto';
+        el('btn-play-pause').textContent = 'Pause';
+        el('btn-live-edge').classList.remove('hidden');
+
+        var ll = global.PureTvApp.getSetting('lowLatency');
+        var llBtn = el('btn-low-latency');
+        if (ll) llBtn.classList.add('active'); else llBtn.classList.remove('active');
+
+        state.chatOpen = !!global.PureTvApp.getSetting('chatOpen');
+        var chatPanel = el('chat-panel');
+        if (state.chatOpen) {
+            chatPanel.classList.remove('hidden');
+            el('btn-toggle-chat').classList.add('active');
+        } else {
+            chatPanel.classList.add('hidden');
+            el('btn-toggle-chat').classList.remove('active');
+        }
+        global.PureTvChat.setSize(global.PureTvApp.getSetting('chatSize'));
+        global.PureTvChat.connect(stream.userLogin, stream.userId, global.PureTvApp.getAuth());
+
+        global.PureTvNav.setScope(overlay);
+        global.PureTvNav.setKeyHandler(handlePlayerKey);
+        showBars(true);
+        global.PureTvNav.focus(el('btn-play-pause'));
+
+        var adBlockOn = global.PureTvApp.getSetting('adBlock');
+        updateAdBlockPill(adBlockOn ? 'UNKNOWN' : 'DISABLED');
+        showStatus('Resolving ad-free stream...');
+
+        var auth = global.PureTvApp.getAuth();
+        global.PureTvApi.openLiveStream({
+            channel: stream.userLogin,
+            token: auth ? auth.token : null,
+            adBlock: adBlockOn,
+            lowLatency: ll
+        }, function (err, res) {
+            if (!state.open || state.channel !== stream.userLogin) return;
+            if (err) {
+                updateAdBlockPill('AD_BLOCK_OFF');
+                showStatus('Failed to open stream: ' + err.message);
+                showBars(false);
+                return;
+            }
+            state.sid = res.sid;
+            state.masterUrl = res.masterUrl;
+            state.variants = res.variants || [];
+            startStatusPolling();
+
+            var pref = global.PureTvApp.getSetting('defaultQuality');
+            if (pref === 'source' && state.variants.length > 0) {
+                applyQuality(0);
+            } else {
+                applyQuality('auto');
+            }
+        });
+    }
+
+    function openVod(vod) {
+        state.open = true;
+        state.isVod = true;
+        state.channel = vod.userLogin;
+        state.streamInfo = null;
+        state.sid = null;
+        state.selectedQuality = 'auto';
+
+        var overlay = el('player-overlay');
+        overlay.classList.remove('hidden');
+        el('player-live-pill').textContent = 'VOD';
+        el('player-delay-badge').classList.add('hidden');
+        el('player-adblock-pill').classList.add('hidden');
+        el('player-channel-name').textContent = vod.userName || vod.userLogin || 'VOD';
+        el('player-stream-title').textContent = vod.title || '';
+        el('player-viewers').textContent = '';
+        el('btn-live-edge').classList.add('hidden');
+        el('chat-panel').classList.add('hidden');
+        global.PureTvChat.disconnect();
+
+        global.PureTvNav.setScope(overlay);
+        global.PureTvNav.setKeyHandler(handlePlayerKey);
+        showBars(true);
+        global.PureTvNav.focus(el('btn-play-pause'));
+        showStatus('Loading VOD...');
+
+        var auth = global.PureTvApp.getAuth();
+        global.PureTvApi.openVod(vod.id, auth ? auth.token : null, function (err, res) {
+            if (!state.open) return;
+            if (err) {
+                showStatus('Failed to open VOD: ' + err.message);
+                showBars(false);
+                return;
+            }
+            state.masterUrl = res.masterUrl;
+            state.variants = res.variants || [];
+            applyQuality('auto');
+        });
+    }
+
+    function closePlayer() {
+        state.open = false;
+        state.qualityModalOpen = false;
+        stopStatusPolling();
+        if (state.barsTimer) { clearTimeout(state.barsTimer); state.barsTimer = null; }
+        global.PureTvChat.disconnect();
+
+        var video = el('video-element');
+        if (video) {
+            try {
+                video.pause();
+                video.removeAttribute('src');
+                video.load();
+            } catch (e) {}
+        }
+
+        el('player-adblock-pill').classList.remove('hidden');
+        el('quality-modal').classList.add('hidden');
+        el('player-overlay').classList.add('hidden');
+        global.PureTvNav.setScope(null);
+        global.PureTvNav.setKeyHandler(null);
+        global.PureTvNav.focusFirst(el('screen-container'));
+    }
+
+    bindStaticEvents();
+
+    global.PureTvPlayer = {
+        openLive: openLive,
+        openVod: openVod,
+        close: closePlayer,
+        isOpen: function () { return state.open; },
+        getCurrentChannel: function () { return state.channel; }
+    };
+})(window);

@@ -1,0 +1,7 @@
+{
+  "name": "com.puretv.twitch.webos.service",
+  "version": "1.18.0",
+  "description": "PureTV local ad-blocking HLS and Twitch API proxy service for LG webOS",
+  "main": "puretv_service.js",
+  "private": true
+}

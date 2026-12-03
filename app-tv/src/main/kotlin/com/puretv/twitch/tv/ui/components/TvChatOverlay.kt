@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,8 +23,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -48,6 +50,7 @@ import com.puretv.twitch.core.chat.missingRankChips
 import com.puretv.twitch.core.chat.ChatRoomModes
 import com.puretv.twitch.core.chat.labels
 import com.puretv.twitch.core.model.ChatMessage
+import com.puretv.twitch.core.model.MessagePart
 import com.puretv.twitch.tv.ui.theme.PureTvTvTheme
 import com.puretv.twitch.tv.ui.theme.PureTvTvType
 import java.time.Instant
@@ -87,6 +90,10 @@ fun TvChatOverlay(
     beside: Boolean = false,
     /** Settings > Chat background: how solid the panel and its rows are (0.4 to 1). */
     opacity: Float = 0.85f,
+    /** True when double-tap Right froze chat for D-pad scrolling. */
+    paused: Boolean = false,
+    /** Highlighted message index while [paused], or null when live. */
+    selectedIndex: Int? = null,
 ) {
     val c = PureTvTvTheme.colors
     val shapes = PureTvTvTheme.shapes
@@ -98,8 +105,8 @@ fun TvChatOverlay(
     // as a busy chat filled up. A quiet chat glides to each new line; a busy one
     // snaps, because an animation restarted on every batch never settles.
     val lastScrollAt = remember { longArrayOf(0L) }
-    LaunchedEffect(messages.lastOrNull()?.id) {
-        if (messages.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(messages.lastOrNull()?.id, paused) {
+        if (paused || messages.isEmpty()) return@LaunchedEffect
         val now = SystemClock.uptimeMillis()
         val busy = now - lastScrollAt[0] < GLIDE_MIN_GAP_MS
         lastScrollAt[0] = now
@@ -109,46 +116,71 @@ fun TvChatOverlay(
         if (busy || far) listState.scrollToItem(messages.lastIndex) else listState.animateScrollToItem(messages.lastIndex)
     }
 
+    LaunchedEffect(paused, selectedIndex) {
+        if (!paused || selectedIndex == null || messages.isEmpty()) return@LaunchedEffect
+        val idx = selectedIndex.coerceIn(0, messages.lastIndex)
+        listState.animateScrollToItem(idx)
+    }
+
     AnimatedVisibility(
         visible = visible,
         enter = if (beside) PureTvTvMotion.ControlsEnter else slideInHorizontally(tween(PureTvTvMotion.Medium, easing = PureTvTvMotion.Standard), initialOffsetX = { it }),
         exit = if (beside) PureTvTvMotion.ControlsExit else slideOutHorizontally(tween(PureTvTvMotion.Exit, easing = PureTvTvMotion.Accelerate), targetOffsetX = { it }),
         modifier = modifier,
     ) {
-        // AnimatedVisibility's content scope is not a BoxScope, so alignment can't
-        // be applied to the rail directly. Fill the transition area and align the
-        // fixed-width rail to the right edge from here, with a margin so all four
-        // corners of the panel below actually show their rounding.
+        // Beside the video, drop the outer margin and rounding so video runs
+        // straight into pure-dark chat with no grey separator line.
         Box(
-            modifier = if (beside) Modifier.fillMaxHeight().padding(24.dp) else Modifier.fillMaxSize().padding(24.dp),
+            modifier = if (beside) Modifier.fillMaxHeight() else Modifier.fillMaxSize().padding(24.dp),
             contentAlignment = Alignment.CenterEnd,
         ) {
+            val panelShape = if (beside) RectangleShape else shapes.paneShape
+            val panelBg = if (beside) c.surfaceLowest else c.surfaceContainer.copy(alpha = opacity)
+            val focusBorder = if (paused) Modifier.border(3.dp, c.primary, panelShape) else Modifier
             Box(
                 modifier = Modifier
                     .fillMaxHeight()
                     .width(420.dp)
-                    .clip(shapes.paneShape)
-                    .background(c.surfaceContainer.copy(alpha = opacity))
+                    .clip(panelShape)
+                    .background(panelBg)
+                    .then(focusBorder)
                     .padding(20.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Chat",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = c.onSurface,
-                        modifier = Modifier.padding(bottom = 4.dp),
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Chat",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = c.onSurface,
+                        )
+                        if (paused) {
+                            Text(
+                                text = "PAUSED · ▲▼ SCROLL",
+                                style = PureTvTvType.dataSmall,
+                                color = c.onPrimary,
+                                modifier = Modifier
+                                    .clip(shapes.pillShape)
+                                    .background(c.primary)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
                     TvRoomModeChips(roomModes)
                     val density = LocalDensity.current
                     CompositionLocalProvider(LocalDensity provides Density(density.density * textScale, density.fontScale)) {
                         LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            items(messages, key = { it.id }) { message ->
+                            itemsIndexed(messages, key = { _, m -> m.id }) { index, message ->
                                 TvChatMessageRow(
                                     message,
                                     emotes = emotes,
                                     badges = badges,
                                     showBadges = showBadges,
                                     opacity = opacity,
+                                    selected = paused && selectedIndex == index,
                                 )
                             }
                         }
@@ -190,6 +222,7 @@ private fun TvRoomModeChips(modes: ChatRoomModes) {
  * reads as distinct rows from three metres away this way, rather than a
  * run-on wall of same-weight text with no boundary between messages.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TvChatMessageRow(
     message: ChatMessage,
@@ -197,6 +230,7 @@ private fun TvChatMessageRow(
     badges: BadgeIndex,
     showBadges: Boolean,
     opacity: Float,
+    selected: Boolean = false,
 ) {
     val c = PureTvTvTheme.colors
     // Subs, raids, "chat cleared" and Twitch's notices carry no user identity: one
@@ -226,6 +260,9 @@ private fun TvChatMessageRow(
     // Keyed on the whole message, not its id: a moderator's delete arrives as a
     // copy with the same id. A new emote map (a live 7TV change) re-renders too.
     val (bodyText, bodyInline) = remember(message, emotes) { buildTvChatBody(message, emotes) }
+    val emoteLabels = remember(message, emotes, selected) {
+        if (!selected) emptyList() else extractMessageEmoteNames(message, emotes)
+    }
 
     Column(
         modifier = Modifier
@@ -236,6 +273,7 @@ private fun TvChatMessageRow(
             // A line that @-mentions the viewer stands out from across the room. The
             // card follows the panel's opacity so a see-through panel stays see-through.
             .background((if (message.mentionsSelf) c.primaryContainer else c.surfaceHigh).copy(alpha = opacity))
+            .then(if (selected) Modifier.border(2.dp, c.primary, shapes.mdShape) else Modifier)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -265,8 +303,42 @@ private fun TvChatMessageRow(
                 style = MaterialTheme.typography.bodyLarge,
                 color = c.onSurface,
             )
+            if (emoteLabels.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(top = 4.dp),
+                ) {
+                    emoteLabels.forEach { label ->
+                        Text(
+                            text = label,
+                            style = PureTvTvType.dataSmall,
+                            color = c.onPrimaryContainer,
+                            modifier = Modifier
+                                .clip(shapes.pillShape)
+                                .background(c.primaryContainer)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
         }
     }
+}
+
+/** Unique emote names in [message] for the selected-row legend when chat is paused. */
+private fun extractMessageEmoteNames(message: ChatMessage, emotes: Map<String, String>): List<String> {
+    val out = LinkedHashSet<String>()
+    message.parsedParts.forEach { part ->
+        when (part) {
+            is MessagePart.TwitchEmote -> out.add(part.name)
+            is MessagePart.ThirdPartyEmote -> out.add(part.name)
+            is MessagePart.Text -> part.content.split(' ').forEach { token ->
+                if (token.isNotBlank() && emotes.containsKey(token)) out.add(token)
+            }
+        }
+    }
+    return out.toList()
 }
 
 /**

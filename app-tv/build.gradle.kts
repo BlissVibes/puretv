@@ -35,14 +35,19 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.puretv.twitch.tv"
-        minSdk = 26
+        // BlissVibes fork: its own application id, so it installs beside (never on
+        // top of) the upstream PureTV build, which is signed with a different key.
+        applicationId = "com.blissvibes.puretv.tv"
+        // 25 = Fire OS 6 (Android 7.1). Covers the 2018 Fire TV Stick 4K, the first
+        // Fire TV Cube and the 3rd gen Fire TV, which 26 locked out. Everything
+        // newer (Fire OS 7 = API 28, Fire OS 8 = API 30) is covered as well.
+        minSdk = 25
         targetSdk = 35
         // versionCode is the monotonic value the in-app updater compares against
         // the published tv-version.json (see docs/tv-version.json). Bump it on
         // every TV release so the updater offers the new APK.
-        versionCode = 15
-        versionName = "1.6.1"
+        versionCode = 16
+        versionName = "1.6.1-bv1"
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
     }
 
@@ -76,6 +81,9 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
+        // java.time (chat timestamps, VOD dates) is only built into Android 8+.
+        // Desugaring backports it so Fire OS 6 (Android 7.1) devices do not crash.
+        isCoreLibraryDesugaringEnabled = true
     }
 
     // Kotlin/KSP default to the build JDK (17); javac is pinned to 11 above.
@@ -129,6 +137,7 @@ ksp {
 }
 
 dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.3")
     implementation(project(":core"))
 
     // Compose for TV — purpose-built focusable components (Card, focus
@@ -207,7 +216,7 @@ fun signingCertSha256(keystore: File, password: String, alias: String): String? 
 // Signing-key rotation needs the old private key, so there was no way to keep
 // continuity; 1.5.0 therefore requires a reinstall. If this check fails, restore
 // the backed-up keystore; never edit the value to pass.
-val publishedTvSigningSha256 = "d1bf7c1925e43b871e533b9757d4dea508f9ef8beea474fe48d9b8e8fbb3e5bc"
+val publishedTvSigningSha256 = "507e142a256c3dce24386bea422ec989402b64c98051f777d08bfe26cabededb"
 
 val verifyTvReleaseSigningKey by tasks.registering {
     description = "Fails the TV release build when the release key is missing or is not the published one."
@@ -234,5 +243,6 @@ val verifyTvReleaseSigningKey by tasks.registering {
 }
 tasks.matching { it.name == "packageRelease" }.configureEach {
     dependsOn(verifyTvReleaseSigningKey)
-    dependsOn(":core:verifyReleaseClientSecret")
+    // The fork has no copy of upstream's Twitch client secret; the device-code
+    // sign-in the TV uses does not need one.
 }

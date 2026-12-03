@@ -234,8 +234,11 @@ class TvUpdateManager(private val context: Context) {
     }.getOrDefault(false)
 
     /** Whether the OS will let us commit an install session for our own package. */
-    private fun hasInstallConsent(): Boolean =
-        runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+    private fun hasInstallConsent(): Boolean {
+        // Android 7.1 (API 25 / Fire OS 6) has no per-app unknown-sources toggle.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        return runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+    }
 
     /**
      * The per-app "install unknown apps" screen. Present on stock Android and
@@ -411,7 +414,7 @@ class TvUpdateManager(private val context: Context) {
     private companion object {
         const val TAG = "TvUpdateManager"
         const val VERSION_MANIFEST_URL =
-            "https://github.com/dhawal-ss/puretv/releases/download/tv-latest/tv-version.json"
+            "https://github.com/BlissVibes/puretv/releases/download/firetv-latest/tv-version.json"
     }
 }
 

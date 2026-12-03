@@ -180,9 +180,8 @@ val tvModule = module {
     // + watchHistoryDao and vodProgressDao for the "Continue watching" row, and
     // followStatus so a follow change updates "Live now" at once.
     viewModel { HomeViewModel(get(), get(), get(), get(), get(), get(), get(), get(), get()) }
-    // TvFollowingViewModel(followedChannelsSource, settings, followStatus): the Following
-    // destination's own nav-rail screen, see TvFollowingScreen.
-    viewModel { TvFollowingViewModel(get(), get(), get()) }
+    // TvFollowingViewModel(followedChannelsSource, settings, followStatus, streamRepository)
+    viewModel { TvFollowingViewModel(get(), get(), get(), get()) }
     // BrowseViewModel(channelRepo, tokenRefresher, settings): tokenRefresher recovers
     // the expired-token 401 that used to blank the category grid; settings hold
     // the chosen order.

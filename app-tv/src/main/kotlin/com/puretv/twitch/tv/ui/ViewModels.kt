@@ -71,6 +71,7 @@ import com.puretv.twitch.core.perf.StreamOpenTiming
 import com.puretv.twitch.core.stream.PlayableStreamCache
 import com.puretv.twitch.core.stream.StreamFailures
 import com.puretv.twitch.tv.data.AppSettingsStore
+import com.puretv.twitch.tv.data.CuratedChannels
 import com.puretv.twitch.tv.data.TokenRefresher
 import com.puretv.twitch.tv.data.db.CachedStreamDao
 import com.puretv.twitch.tv.data.db.toCachedStream
@@ -106,6 +107,7 @@ data class HomeUiState(
     /** False until the stored session has been read, so a signed-in cold start never flashes the sign-in panel. */
     val sessionKnown: Boolean = false,
     val followedLive: List<StreamInfo> = emptyList(),
+    val recommendedLive: List<StreamInfo> = emptyList(),
     val topStreams: List<StreamInfo> = emptyList(),
     val isLoading: Boolean = false,
     val error: String? = null,
@@ -178,7 +180,8 @@ class HomeViewModel(
         viewModelScope.launch {
             cachedStreamDao.observeAll().collect { cached ->
                 if (!freshTopStreamsArrived && cached.isNotEmpty()) {
-                    _state.update { it.copy(topStreams = cached.map { c -> c.toStreamInfo() }, isLoading = false) }
+                    val filtered = CuratedChannels.filterForHome(cached.map { c -> c.toStreamInfo() })
+                    _state.update { it.copy(topStreams = filtered, isLoading = false) }
                 }
             }
         }
@@ -187,7 +190,10 @@ class HomeViewModel(
             streamRepository.topStreams.collect { top ->
                 if (top.isNotEmpty()) {
                     freshTopStreamsArrived = true
-                    _state.update { it.copy(topStreams = top, error = null) }
+                    _state.update { state ->
+                        val shown = (state.followedLive + state.recommendedLive).mapTo(HashSet()) { it.userLogin.lowercase() }
+                        state.copy(topStreams = CuratedChannels.filterForHome(top, shown), error = null)
+                    }
                     runCatching {
                         val now = System.currentTimeMillis()
                         cachedStreamDao.upsertAll(top.map { it.toCachedStream(now) })
@@ -259,11 +265,12 @@ class HomeViewModel(
                 // not linger as a FOLLOWING hero above the sign-in panel.
                 _state.update { it.copy(followedLive = emptyList()) }
             }
+            refreshRecommendedLive()
             val ok = loadTopStreamsResilient()
             _state.update {
                 it.copy(
                     isLoading = false,
-                    error = if (!ok && it.topStreams.isEmpty()) "Couldn't load. Check your connection and try again." else null,
+                    error = if (!ok && it.topStreams.isEmpty() && it.recommendedLive.isEmpty()) "Couldn't load. Check your connection and try again." else null,
                 )
             }
             refreshContinueLive()
@@ -278,7 +285,23 @@ class HomeViewModel(
         val id = userId ?: settings.flow.first().userId
         if (id.isBlank()) return
         runCatching { liveFollows.followedLive(id) }
-            .onSuccess { live -> _state.update { it.copy(followedLive = live.sortedByDescending { s -> s.viewerCount }) } }
+            .onSuccess { live ->
+                val filtered = CuratedChannels.filterForHome(live.sortedByDescending { s -> s.viewerCount })
+                _state.update { it.copy(followedLive = filtered) }
+            }
+    }
+
+    /** Built-in recommended channels that are live right now, sorted by viewers. */
+    private suspend fun refreshRecommendedLive() {
+        runCatching { streamRepository.streamsForChannels(CuratedChannels.CURATED_LOGINS) }
+            .onSuccess { live ->
+                _state.update { state ->
+                    val shown = state.followedLive.mapTo(HashSet()) { it.userLogin.lowercase() }
+                    val rec = CuratedChannels.filterForHome(live.sortedByDescending { it.viewerCount }, shown)
+                    val topFiltered = CuratedChannels.filterForHome(state.topStreams, shown)
+                    state.copy(recommendedLive = rec, topStreams = topFiltered)
+                }
+            }
     }
 
     /**
@@ -333,6 +356,7 @@ data class TvFollowingUiState(
     val isLoading: Boolean = false,
     val live: List<FollowRow> = emptyList(),
     val offline: List<FollowRow> = emptyList(),
+    val defaultLive: List<StreamInfo> = emptyList(),
     val errored: Boolean = false,
     /** Why the last load failed, in words (see StreamFailures); null when it worked. */
     val errorReason: String? = null,
@@ -356,6 +380,7 @@ class TvFollowingViewModel(
     private val source: FollowedChannelsSource,
     private val settings: AppSettingsStore,
     private val followStatus: FollowStatus,
+    private val streamRepository: StreamRepository,
 ) : ViewModel() {
     private val _state = MutableStateFlow(TvFollowingUiState())
     val state: StateFlow<TvFollowingUiState> = _state.asStateFlow()
@@ -431,9 +456,15 @@ class TvFollowingViewModel(
         val userId = settings.flow.first().userId
         if (userId.isBlank()) {
             // Signed out (manually or via token-expiry): drop cached profiles so a
-            // different account signing in next within this process never reuses them.
+            // different account signing in next within this process never reuses them,
+            // and populate the built-in default follows list.
             source.clear()
             _state.update { it.copy(isLoggedIn = false, isLoading = false, live = emptyList(), offline = emptyList()) }
+            runCatching { streamRepository.streamsForChannels(CuratedChannels.CURATED_LOGINS) }
+                .onSuccess { live ->
+                    val filtered = CuratedChannels.filterForHome(live.sortedByDescending { it.viewerCount })
+                    _state.update { it.copy(defaultLive = filtered) }
+                }
             return
         }
         val startedAt = signOutCount

@@ -1,6 +1,6 @@
 {
-  "versionCode": 15,
-  "versionName": "1.6.1",
-  "apkUrl": "https://github.com/dhawal-ss/puretv/releases/download/tv-latest/PureTV-FireTV-AndroidTV.apk",
-  "notes": "Grand Theft Auto VI, and other busy categories, load again. One stream with no tags could stop a whole category from loading. Error messages are in plain words now too.\n\nStill on 1.4 or older? This button can't update you. Uninstall PureTV and sideload 1.6.1 from the GitHub releases page instead."
+  "versionCode": 16,
+  "versionName": "1.6.1-bv1",
+  "apkUrl": "https://github.com/BlissVibes/puretv/releases/download/firetv-latest/PureTV-FireTV-AndroidTV.apk",
+  "notes": "BlissVibes Fire TV & Android TV release: Fire OS 6+ support (2018 Fire TV Stick 4K and newer), curated Recommended Live & default follows, seamless chat panel, double-tap Right to pause & scroll chat with emote name labels."
 }

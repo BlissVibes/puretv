@@ -115,7 +115,9 @@ fun TvHomeScreen(
     val firstCardFocusRequester = remember { FocusRequester() }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    val hero = state.followedLive.firstOrNull() ?: state.topStreams.firstOrNull()
+    val hero = state.followedLive.firstOrNull()
+        ?: state.recommendedLive.firstOrNull()
+        ?: state.topStreams.firstOrNull()
 
     // The row a stream is opened from is the set the remote flips through (when the
     // channel is not one of the viewer's live follows, which are tried first).
@@ -131,9 +133,9 @@ fun TvHomeScreen(
     // (the hero's "Watch now" button, or the first shelf card when nothing is
     // live) exists, then stop for good so it never yanks focus away later.
     var initialFocusClaimed by remember { mutableStateOf(false) }
-    LaunchedEffect(hero, state.followedLive, state.topStreams, initialFocusClaimed) {
+    LaunchedEffect(hero, state.followedLive, state.recommendedLive, state.topStreams, initialFocusClaimed) {
         if (initialFocusClaimed) return@LaunchedEffect
-        if (hero == null && state.followedLive.isEmpty() && state.topStreams.isEmpty()) return@LaunchedEffect
+        if (hero == null && state.followedLive.isEmpty() && state.recommendedLive.isEmpty() && state.topStreams.isEmpty()) return@LaunchedEffect
         val requester = if (hero != null) heroFocusRequester else firstCardFocusRequester
         initialFocusClaimed = runCatching { requester.requestFocus() }.isSuccess
     }
@@ -207,12 +209,15 @@ fun TvHomeScreen(
             }
 
             hero?.let { h ->
-                // The ?: chain above always prefers a followed live stream, so
-                // whenever that list isn't empty, `h` IS its first entry.
+                val heroRow = when {
+                    state.followedLive.isNotEmpty() -> state.followedLive
+                    state.recommendedLive.isNotEmpty() -> state.recommendedLive
+                    else -> state.topStreams
+                }
                 HomeHero(
                     stream = h,
                     followedLive = state.followedLive.isNotEmpty(),
-                    onWatch = { openFrom(if (state.followedLive.isNotEmpty()) state.followedLive else state.topStreams, h.userLogin) },
+                    onWatch = { openFrom(heroRow, h.userLogin) },
                     watchFocusRequester = heroFocusRequester,
                 )
             }
@@ -244,10 +249,18 @@ fun TvHomeScreen(
                     onOpenStream = { openFrom(state.followedLive, it) },
                 )
             }
+            if (state.recommendedLive.isNotEmpty()) {
+                ContentRow(
+                    title = "Recommended · Live now",
+                    streams = state.recommendedLive,
+                    firstCardFocusRequester = if (hero == null && state.followedLive.isEmpty()) firstCardFocusRequester else null,
+                    onOpenStream = { openFrom(state.recommendedLive, it) },
+                )
+            }
             ContentRow(
                 title = "Live Channels",
                 streams = state.topStreams,
-                firstCardFocusRequester = if (hero == null && state.followedLive.isEmpty()) firstCardFocusRequester else null,
+                firstCardFocusRequester = if (hero == null && state.followedLive.isEmpty() && state.recommendedLive.isEmpty()) firstCardFocusRequester else null,
                 onOpenStream = { openFrom(state.topStreams, it) },
             )
 

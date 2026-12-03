@@ -113,6 +113,10 @@ fun TvStreamScreen(
 
     var controlsVisible by remember { mutableStateOf(true) }
     var chatVisible by remember { mutableStateOf(false) }
+    var chatPaused by remember { mutableStateOf(false) }
+    var frozenChatMessages by remember { mutableStateOf<List<com.puretv.twitch.core.model.ChatMessage>>(emptyList()) }
+    var selectedChatIndex by remember { mutableStateOf<Int?>(null) }
+    var lastRightPressAt by remember { mutableStateOf(0L) }
     var isPlaying by remember { mutableStateOf(true) }
     val quality = state.quality ?: StreamQuality.AUTO
     // Restarts the controls' auto-hide countdown; bumped by input while they are up.
@@ -271,6 +275,55 @@ fun TvStreamScreen(
 
                 val key = event.key.toRemoteKey()
                 val current = latestState
+
+                // Chat focus mode: chat is frozen so Up/Down walk through messages
+                // (and reveal emote names on the selected row). Left/Back/OK resume live.
+                if (chatPaused) {
+                    val lastIdx = (frozenChatMessages.size - 1).coerceAtLeast(0)
+                    when (key) {
+                        RemoteKey.Up -> {
+                            selectedChatIndex = ((selectedChatIndex ?: lastIdx) - 1).coerceAtLeast(0)
+                            return@onKeyEvent true
+                        }
+                        RemoteKey.Down -> {
+                            selectedChatIndex = ((selectedChatIndex ?: lastIdx) + 1).coerceAtMost(lastIdx)
+                            return@onKeyEvent true
+                        }
+                        RemoteKey.ChannelUp -> {
+                            selectedChatIndex = ((selectedChatIndex ?: lastIdx) - 8).coerceAtLeast(0)
+                            return@onKeyEvent true
+                        }
+                        RemoteKey.ChannelDown -> {
+                            selectedChatIndex = ((selectedChatIndex ?: lastIdx) + 8).coerceAtMost(lastIdx)
+                            return@onKeyEvent true
+                        }
+                        RemoteKey.Left, RemoteKey.Back, RemoteKey.Center -> {
+                            chatPaused = false
+                            selectedChatIndex = null
+                            frozenChatMessages = emptyList()
+                            return@onKeyEvent true
+                        }
+                        RemoteKey.Right -> return@onKeyEvent true
+                        else -> Unit
+                    }
+                }
+
+                // Double-tap Right (controls hidden, non-repeat) pauses & focuses chat.
+                if (!controlsVisible && key == RemoteKey.Right && event.nativeKeyEvent.repeatCount == 0) {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    if (now - lastRightPressAt < DOUBLE_PRESS_MS) {
+                        lastRightPressAt = 0L
+                        chatVisible = true
+                        frozenChatMessages = current.chatMessages
+                        chatPaused = true
+                        selectedChatIndex = (frozenChatMessages.size - 1).takeIf { it >= 0 }
+                        return@onKeyEvent true
+                    }
+                    lastRightPressAt = now
+                } else if (key != RemoteKey.Right) {
+                    lastRightPressAt = 0L
+                }
+
                 val action = RemoteKeys.decide(
                     key,
                     RemoteState(
@@ -360,11 +413,27 @@ fun TvStreamScreen(
                     playPauseFocusRequester = playPauseFocusRequester,
                 )
                 if (!state.chatBesideVideo) {
-                    StreamChat(state = state, visible = chatVisible, beside = false, modifier = Modifier.fillMaxSize())
+                    StreamChat(
+                        state = state,
+                        visible = chatVisible,
+                        beside = false,
+                        paused = chatPaused,
+                        frozenMessages = frozenChatMessages,
+                        selectedIndex = selectedChatIndex,
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 }
             }
             if (state.chatBesideVideo) {
-                StreamChat(state = state, visible = chatVisible, beside = true, modifier = Modifier.fillMaxHeight())
+                StreamChat(
+                    state = state,
+                    visible = chatVisible,
+                    beside = true,
+                    paused = chatPaused,
+                    frozenMessages = frozenChatMessages,
+                    selectedIndex = selectedChatIndex,
+                    modifier = Modifier.fillMaxHeight(),
+                )
             }
         }
 
@@ -402,10 +471,18 @@ private fun Key.toRemoteKey(): RemoteKey = when (this) {
 
 /** The stream's chat, in either position, wired to the screen state. */
 @Composable
-private fun StreamChat(state: StreamUiState, visible: Boolean, beside: Boolean, modifier: Modifier) {
+private fun StreamChat(
+    state: StreamUiState,
+    visible: Boolean,
+    beside: Boolean,
+    paused: Boolean,
+    frozenMessages: List<com.puretv.twitch.core.model.ChatMessage>,
+    selectedIndex: Int?,
+    modifier: Modifier,
+) {
     TvChatOverlay(
         visible = visible,
-        messages = state.chatMessages,
+        messages = if (paused) frozenMessages else state.chatMessages,
         modifier = modifier,
         textScale = state.chatTextScale,
         roomModes = state.roomModes,
@@ -414,8 +491,12 @@ private fun StreamChat(state: StreamUiState, visible: Boolean, beside: Boolean, 
         emotes = state.emotes,
         beside = beside,
         opacity = state.chatOpacity,
+        paused = paused,
+        selectedIndex = selectedIndex,
     )
 }
+
+private const val DOUBLE_PRESS_MS = 450L
 
 /**
  * The player surface, the failure explanation and the controls, all within the

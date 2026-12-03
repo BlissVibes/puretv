@@ -8,7 +8,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -60,11 +63,13 @@ import com.puretv.twitch.tv.ui.components.TvNavDrawer
 import com.puretv.twitch.tv.ui.components.TvPageTitle
 import com.puretv.twitch.tv.ui.components.TvPanel
 import com.puretv.twitch.tv.ui.components.TvSectionHeading
+import com.puretv.twitch.tv.ui.components.TvStreamCard
 import com.puretv.twitch.tv.ui.components.formatTvViewerCount
 import com.puretv.twitch.tv.ui.components.prewarmStreamOnFocus
 import com.puretv.twitch.tv.ui.components.tvFocusClickable
 import com.puretv.twitch.tv.ui.theme.PureTvTvTheme
 import com.puretv.twitch.tv.ui.theme.PureTvTvType
+import com.puretv.twitch.tv.ui.theme.TvShelfScroll
 import org.koin.androidx.compose.koinViewModel
 
 /**
@@ -177,7 +182,27 @@ fun TvFollowingScreen(
             }
 
             when {
-                !state.isLoggedIn -> SignedOutBlock(onSignIn = onOpenLogin, focusRequester = firstFocusRequester)
+                !state.isLoggedIn -> {
+                    SignedOutBlock(onSignIn = onOpenLogin, focusRequester = firstFocusRequester)
+                    if (state.defaultLive.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                            TvSectionHeading("Default Follows · Live now (${state.defaultLive.size})")
+                            TvShelfScroll {
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                                    contentPadding = PaddingValues(vertical = 8.dp),
+                                ) {
+                                    items(state.defaultLive, key = { it.id }) { stream ->
+                                        TvStreamCard(
+                                            stream = stream,
+                                            onClick = { onOpenChannel(stream.userLogin) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // isLoading is only ever true while there's no data yet (see
                 // TvFollowingViewModel.loadOnce), so this never flashes on a refresh.

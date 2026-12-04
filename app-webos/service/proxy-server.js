@@ -484,14 +484,16 @@ function createProxyServer(options) {
     }
 
     function sendHls(res, status, content) {
+        var buf = new Buffer(String(content || ''), 'utf8');
         res.writeHead(status, {
             'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+            'Content-Length': buf.length,
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
             'Access-Control-Allow-Headers': 'Content-Type, Authorization, Client-Id',
             'Cache-Control': 'no-store, no-cache, must-revalidate'
         });
-        res.end(content);
+        res.end(buf);
     }
 
     function readBody(req, callback) {
@@ -708,60 +710,83 @@ function createProxyServer(options) {
             if (!variant) return sendJson(res, 404, { error: 'Unknown variant' });
             var singleRendition = q.single === '1';
 
-            return fetchUrl(variant.url, { timeout: 8000 }, function (err, up) {
-                if (err || up.status < 200 || up.status >= 300) {
-                    session.adBlockStatus = 'AD_BLOCK_OFF';
-                    return res.writeHead(up ? up.status : 502) || res.end('Upstream variant error');
-                }
-                var raw = up.body;
+            var holdStartedAt = Date.now();
+            var HOLD_POLL_MS = 2000;
+            var HOLD_MAX_MS = 28000;
+            var clientClosed = false;
+            req.on('close', function () { clientClosed = true; });
 
-                if (!session.adBlock) {
-                    session.adBlockStatus = 'DISABLED';
-                    session.delaySec = estimateDelaySeconds(raw);
-                    return sendHls(res, 200, raw);
-                }
+            function finalize(playlistContent, strategy, status, removedCount) {
+                if (clientClosed) return;
+                var norm = timelineNormalizer.normalize(variant.url, playlistContent);
+                session.adBlockStatus = status;
+                session.strategy = strategy;
+                if (removedCount) session.adSegmentsRemoved += removedCount;
+                var delay = estimateDelaySeconds(norm.content);
+                if (delay !== null) session.delaySec = delay;
+                sendHls(res, 200, norm.content);
+            }
 
-                function finalize(playlistContent, strategy, status, removedCount) {
-                    var norm = timelineNormalizer.normalize(variant.url, playlistContent);
-                    session.adBlockStatus = status;
-                    session.strategy = strategy;
-                    if (removedCount) session.adSegmentsRemoved += removedCount;
-                    var delay = estimateDelaySeconds(norm.content);
-                    if (delay !== null) session.delaySec = delay;
-                    sendHls(res, 200, norm.content);
-                }
-
-                if (!adblock.AdMarkers.containsAds(raw)) {
-                    var cleanContent = session.lowLatency
-                        ? adblock.TwitchPrefetch.liveEdge(raw, singleRendition)
-                        : raw;
-                    return finalize(cleanContent, 'CLEAN', 'AD_BLOCKED', 0);
-                }
-
-                // Ad detected! Strategy 1: VAFT backup player-type swap
-                backupResolver.resolveAdFree(
-                    session.channel,
-                    variant.resolution,
-                    variant.frameRate,
-                    function (bErr, backup) {
-                        if (!bErr && backup && backup.mediaPlaylist) {
-                            var swapped = session.lowLatency
-                                ? adblock.TwitchPrefetch.liveEdge(backup.mediaPlaylist, singleRendition)
-                                : backup.mediaPlaylist;
-                            return finalize(swapped, 'BACKUP:' + backup.playerType, 'AD_BLOCKED', 0);
-                        }
-                        // Strategy 2: Strip ad pod locally
-                        try {
-                            var filtered = adblock.ManifestRewriter.filterPlaylist(raw);
-                            var stripped = adblock.TwitchPrefetch.strip(filtered.content);
-                            var st = filtered.containedAds ? 'AD_FILTERED' : 'AD_BLOCKED';
-                            return finalize(stripped, 'STRIP', st, filtered.adSegmentsRemoved);
-                        } catch (stripErr) {
-                            return finalize(adblock.TwitchPrefetch.strip(raw), 'FAILED', 'AD_BLOCK_OFF', 0);
-                        }
+            function fetchAndClean() {
+                if (clientClosed) return;
+                fetchUrl(variant.url, { timeout: 8000 }, function (err, up) {
+                    if (clientClosed) return;
+                    if (err || up.status < 200 || up.status >= 300) {
+                        session.adBlockStatus = 'AD_BLOCK_OFF';
+                        res.writeHead(up ? up.status : 502);
+                        return res.end('Upstream variant error');
                     }
-                );
-            });
+                    var raw = up.body;
+
+                    if (!session.adBlock) {
+                        session.adBlockStatus = 'DISABLED';
+                        session.delaySec = estimateDelaySeconds(raw);
+                        return sendHls(res, 200, raw);
+                    }
+
+                    if (!adblock.AdMarkers.containsAds(raw)) {
+                        var cleanContent = session.lowLatency
+                            ? adblock.TwitchPrefetch.liveEdge(raw, singleRendition)
+                            : raw;
+                        return finalize(cleanContent, 'CLEAN', 'AD_BLOCKED', 0);
+                    }
+
+                    // Ad detected! Strategy 1: VAFT backup player-type swap
+                    backupResolver.resolveAdFree(
+                        session.channel,
+                        variant.resolution,
+                        variant.frameRate,
+                        function (bErr, backup) {
+                            if (clientClosed) return;
+                            if (!bErr && backup && backup.mediaPlaylist) {
+                                var swapped = session.lowLatency
+                                    ? adblock.TwitchPrefetch.liveEdge(backup.mediaPlaylist, singleRendition)
+                                    : backup.mediaPlaylist;
+                                return finalize(swapped, 'BACKUP:' + backup.playerType, 'AD_BLOCKED', 0);
+                            }
+                            // Strategy 2: Strip ad pod locally
+                            try {
+                                var filtered = adblock.ManifestRewriter.filterPlaylist(raw);
+                                var stripped = adblock.TwitchPrefetch.strip(filtered.content);
+                                var st = filtered.containedAds ? 'AD_FILTERED' : 'AD_BLOCKED';
+                                // Hold empty preroll windows (mirrors core/MediaPlaylistCleaner holdEmptyWindows):
+                                // webOS native <video> permanently stalls if handed a 0-segment media playlist.
+                                if (adblock.segmentCount(stripped) === 0 && (Date.now() - holdStartedAt) < HOLD_MAX_MS) {
+                                    session.adBlockStatus = 'AD_FILTERED';
+                                    session.strategy = 'HOLD';
+                                    setTimeout(fetchAndClean, HOLD_POLL_MS);
+                                    return;
+                                }
+                                return finalize(stripped, 'STRIP', st, filtered.adSegmentsRemoved);
+                            } catch (stripErr) {
+                                return finalize(adblock.TwitchPrefetch.strip(raw), 'FAILED', 'AD_BLOCK_OFF', 0);
+                            }
+                        }
+                    );
+                });
+            }
+
+            return fetchAndClean();
         }
 
         // ---- Stream Status (for ad-block pill & live delay) ----

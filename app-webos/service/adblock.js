@@ -250,6 +250,7 @@ function isStructuralHeaderTag(line) {
         startsWith(line, '#EXT-X-INDEPENDENT-SEGMENTS') ||
         startsWith(line, '#EXT-X-ALLOW-CACHE') ||
         startsWith(line, '#EXT-X-START') ||
+        startsWith(line, '#EXT-X-MAP') ||
         startsWith(line, '#EXT-X-TWITCH');
 }
 
@@ -625,6 +626,7 @@ function isPersistentHeader(line) {
         startsWith(line, '#EXT-X-INDEPENDENT-SEGMENTS') ||
         startsWith(line, '#EXT-X-ALLOW-CACHE') ||
         startsWith(line, '#EXT-X-START') ||
+        startsWith(line, '#EXT-X-MAP') ||
         startsWith(line, LIVE_SEQ) ||
         startsWith(line, ELAPSED_SECS) ||
         startsWith(line, '#EXT-X-TWITCH-TOTAL-SECS') ||

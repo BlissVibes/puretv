@@ -99,6 +99,21 @@ function testTimelineNormalizer() {
     assert.strictEqual(r2.mediaSequence, 5000);
     assert.strictEqual(r2.segmentsTrimmed, 1);
     assert.strictEqual(r2.content.indexOf('seg-4999.ts'), -1);
+
+    // fMP4 #EXT-X-MAP init segment must survive both ad stripping and timeline trimming
+    var fmp4 = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:6',
+        '#EXT-X-MEDIA-SEQUENCE:4999',
+        '#EXT-X-TWITCH-LIVE-SEQUENCE:4999',
+        '#EXT-X-MAP:URI="https://example.com/init.mp4"',
+        '#EXTINF:2.0,live',
+        'seg-4999.mp4',
+        '#EXTINF:2.0,live',
+        'seg-5000.mp4'
+    ].join('\n');
+    var r3 = norm.normalize('chan-1', fmp4);
+    assert.notStrictEqual(r3.content.indexOf('#EXT-X-MAP:URI="https://example.com/init.mp4"'), -1);
 }
 
 function testTwitchPrefetch() {

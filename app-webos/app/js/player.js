@@ -106,6 +106,11 @@
                 if (err || !st) return;
                 updateAdBlockPill(st.adBlockStatus);
                 updateDelayBadge(st.delaySec);
+                var statusBox = el('player-center-status');
+                var statusLbl = el('player-status-text');
+                if (statusBox && !statusBox.classList.contains('hidden') && statusLbl && st.strategy === 'HOLD') {
+                    statusLbl.textContent = 'Skipping preroll ad...';
+                }
             });
         }, 2500);
     }

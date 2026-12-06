@@ -308,6 +308,7 @@
             var qs = 'channel=' + encodeURIComponent(opts.channel) +
                 '&adBlock=' + (opts.adBlock === false ? '0' : '1') +
                 '&lowLatency=' + (opts.lowLatency ? '1' : '0');
+            if (opts.playerType) qs += '&playerType=' + encodeURIComponent(opts.playerType);
             if (opts.token) qs += '&token=' + encodeURIComponent(opts.token);
             xhrJson('GET', baseUrl() + '/stream/open?' + qs, null, callback);
         },

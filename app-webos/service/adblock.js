@@ -11,7 +11,27 @@
  */
 
 var AD_SIGNIFIER = 'stitched';
-var AD_SIGNIFIERS = [AD_SIGNIFIER, '#EXT-X-CUE-OUT'];
+var AD_SIGNIFIERS = [
+    AD_SIGNIFIER,
+    '#EXT-X-CUE-OUT',
+    'twitch-ad-commercial',
+    'X-TV-TWITCH-AD-',
+    'SCTE35-OUT',
+    ',Amazon'
+];
+
+function isAdDateRange(line) {
+    if (!startsWith(line, '#EXT-X-DATERANGE')) return false;
+    return containsIgnoreCase(line, AD_SIGNIFIER) ||
+        containsIgnoreCase(line, 'twitch-ad-commercial') ||
+        containsIgnoreCase(line, 'X-TV-TWITCH-AD-') ||
+        containsIgnoreCase(line, 'SCTE35-OUT');
+}
+
+function isAmazonExtinf(line) {
+    return startsWith(line, '#EXTINF:') &&
+        (containsIgnoreCase(line, ',amazon') || containsIgnoreCase(line, 'amazon|'));
+}
 
 function containsIgnoreCase(haystack, needle) {
     if (!haystack || !needle) return false;
@@ -390,7 +410,7 @@ function startsWithUnmarkedAdTail(playlist) {
     for (var i = 0; i < lines.length; i++) {
         var line = lines[i].trim();
         if (line === '') continue;
-        if (startsWith(line, '#EXT-X-DATERANGE') && containsIgnoreCase(line, AD_SIGNIFIER)) {
+        if (isAdDateRange(line)) {
             return sawLeadingSegment && sawBareDiscontinuity;
         }
         if (startsWith(line, '#EXT-X-CUE-OUT')) {
@@ -420,6 +440,7 @@ var ManifestRewriter = {
         var podDurationTarget = 0.0;
         var consumedAdSeconds = 0.0;
         var pendingSegmentSeconds = DEFAULT_AD_SEGMENT_SECONDS;
+        var skipNextAmazonUri = false;
 
         function appendSpliceDiscontinuity() {
             if (cleaned.length === 0 || cleaned[cleaned.length - 1] !== '#EXT-X-DISCONTINUITY') {
@@ -439,7 +460,7 @@ var ManifestRewriter = {
 
             if (isStructuralHeaderTag(line)) {
                 cleaned.push(line);
-            } else if (startsWith(line, '#EXT-X-DATERANGE') && containsIgnoreCase(line, AD_SIGNIFIER)) {
+            } else if (isAdDateRange(line)) {
                 if (!inAdBreak) {
                     inAdBreak = true;
                     adSegmentsThisPod = 0;
@@ -447,6 +468,16 @@ var ManifestRewriter = {
                 }
                 var d1 = parseDuration(line);
                 if (d1 !== null && d1 > podDurationTarget) podDurationTarget = d1;
+                sawAdMarkers = true;
+            } else if (!inAdBreak && isAmazonExtinf(line)) {
+                // Unmarked Amazon ad segment outside a DATERANGE/CUE-OUT bracket:
+                // drop this EXTINF and its immediately following segment URI.
+                skipNextAmazonUri = true;
+                sawAdMarkers = true;
+            } else if (!inAdBreak && skipNextAmazonUri && isSegmentUri) {
+                skipNextAmazonUri = false;
+                removedSegments++;
+                lastRemovedSegmentIndex = rawSegmentIndex;
                 sawAdMarkers = true;
             } else if (startsWith(line, '#EXT-X-CUE-OUT')) {
                 if (!inAdBreak) {

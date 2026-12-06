@@ -18,6 +18,7 @@
         adBlock: true,
         lowLatency: true,
         showDelay: true,
+        reconnectMode: 'realtime', // 'realtime' | 'buffer'
         defaultQuality: 'auto',
         chatOpen: true,
         chatSize: 'md'
@@ -605,9 +606,31 @@
             parent.appendChild(row);
         }
 
-        addToggleRow(playGrp, 'Ad Blocker (VAFT Engine)', 'Swaps ad playlists to clean backup feeds and strips ad pods locally on your TV.', 'adBlock');
+        addToggleRow(playGrp, 'Ad Blocker (VAFT Engine)', 'Pre-probes prerolls, swaps ad playlists to clean feeds, and strips ad pods locally on your TV.', 'adBlock');
         addToggleRow(playGrp, 'Low Latency Mode', 'Tightens playlist refresh and promotes prefetch segments closer to live.', 'lowLatency');
         addToggleRow(playGrp, 'Show Stream Delay', 'Displays live delay in seconds beside the LIVE pill.', 'showDelay');
+
+        // Aggressive Reconnect Mode row
+        var rRow = document.createElement('div');
+        rRow.className = 'setting-row';
+        var isBufMode = settings.reconnectMode === 'buffer';
+        rRow.innerHTML = '<div><div class="setting-label">Aggressive Reconnect Mode</div>' +
+            '<div class="setting-desc">' +
+            (isBufMode
+                ? 'Resume Position: furiously reconnects and resumes right from where the stream cut out (up to 90s buffer).'
+                : 'Real-Time Live: furiously reconnects and snaps to the live edge so the stream never hangs or drifts.') +
+            '</div></div>';
+        var rBtn = document.createElement('button');
+        rBtn.className = 'pill-btn active focusable';
+        rBtn.textContent = isBufMode ? 'Resume Position' : 'Real-Time Live';
+        rBtn.onclick = function () {
+            settings.reconnectMode = isBufMode ? 'realtime' : 'buffer';
+            saveSettings();
+            renderSettings();
+            toast('Reconnect: ' + (settings.reconnectMode === 'buffer' ? 'Resume Position' : 'Real-Time Live'));
+        };
+        rRow.appendChild(rBtn);
+        playGrp.appendChild(rRow);
 
         // Default quality row
         var qRow = document.createElement('div');

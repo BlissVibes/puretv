@@ -40,6 +40,21 @@ function testManifestRewriterStitchedPod() {
     assert.notStrictEqual(res.content.indexOf('content-103.ts'), -1);
     // Sequence repaired to first post-ad segment (100 + 3 = 103)
     assert.notStrictEqual(res.content.indexOf('#EXT-X-MEDIA-SEQUENCE:103'), -1);
+
+    // Unmarked ,Amazon ad segment outside DATERANGE must also be stripped
+    var bareAmazon = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA-SEQUENCE:200',
+        '#EXTINF:2.000,Amazon',
+        'sneaky-ad.ts',
+        '#EXTINF:2.000,live',
+        'real-content.ts'
+    ].join('\n');
+    assert.strictEqual(adblock.AdMarkers.containsAds(bareAmazon), true);
+    var res2 = adblock.ManifestRewriter.filterPlaylist(bareAmazon);
+    assert.strictEqual(res2.containedAds, true);
+    assert.strictEqual(res2.content.indexOf('sneaky-ad.ts'), -1);
+    assert.notStrictEqual(res2.content.indexOf('real-content.ts'), -1);
 }
 
 function testHlsMasterParser() {

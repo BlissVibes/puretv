@@ -16,10 +16,10 @@ var USHER_BASE = 'https://usher.ttvnw.net/api/channel/hls';
 var USHER_VOD_BASE = 'https://usher.ttvnw.net/vod';
 
 var PRIMARY_PLAYER_TYPE = 'popout';
-var BACKUP_PLAYER_TYPES = ['embed', 'site'];
+var BACKUP_PLAYER_TYPES = ['embed', 'thunderdome', 'frontpage', 'site'];
 var BACKUP_CACHE_TTL_MS = 90000;
 var BACKUP_FAIL_BACKOFF_MS = 15000;
-var BACKUP_TIMEOUT_MS = 4000;
+var BACKUP_TIMEOUT_MS = 3500;
 
 var PLAYBACK_ACCESS_TOKEN_QUERY =
     'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) { ' +
@@ -453,6 +453,111 @@ function estimateDelaySeconds(playlist) {
     return Math.round(diffSec * 10) / 10;
 }
 
+// ---- Rolling 90-second segment ring buffer (for Aggressive Resume mode) -----
+
+var MAX_HISTORY_SEGMENTS = 45; // ~90 seconds of 2s Twitch segments
+
+function SegmentRingBuffer() {
+    this.byChannel = {};
+}
+
+SegmentRingBuffer.prototype._extractSegments = function (playlist) {
+    var lines = playlist.replace(/\r\n/g, '\n').split('\n');
+    var mapLine = null;
+    var targetDur = '2';
+    var version = '3';
+    var segs = [];
+    var pendingDateMs = null;
+    var pendingDateLine = null;
+    var pendingExtinf = '#EXTINF:2.000,live';
+
+    for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].trim();
+        if (!line) continue;
+        if (line.indexOf('#EXT-X-MAP:') === 0) {
+            mapLine = line;
+        } else if (line.indexOf('#EXT-X-TARGETDURATION:') === 0) {
+            targetDur = line.substring('#EXT-X-TARGETDURATION:'.length).trim() || '2';
+        } else if (line.indexOf('#EXT-X-VERSION:') === 0) {
+            version = line.substring('#EXT-X-VERSION:'.length).trim() || '3';
+        } else if (line.indexOf('#EXT-X-PROGRAM-DATE-TIME:') === 0) {
+            pendingDateLine = line;
+            var ms = Date.parse(line.substring('#EXT-X-PROGRAM-DATE-TIME:'.length).trim());
+            pendingDateMs = isNaN(ms) ? null : ms;
+        } else if (line.indexOf('#EXTINF:') === 0) {
+            pendingExtinf = line;
+        } else if (line.charAt(0) !== '#') {
+            segs.push({
+                uri: line,
+                extinf: pendingExtinf,
+                dateLine: pendingDateLine,
+                dateMs: pendingDateMs || Date.now()
+            });
+            pendingDateLine = null;
+            pendingDateMs = null;
+            pendingExtinf = '#EXTINF:2.000,live';
+        }
+    }
+    return { mapLine: mapLine, targetDur: targetDur, version: version, segments: segs };
+};
+
+SegmentRingBuffer.prototype.record = function (channelKey, playlist) {
+    if (!channelKey || !playlist) return;
+    var parsed = this._extractSegments(playlist);
+    if (parsed.segments.length === 0) return;
+
+    var entry = this.byChannel[channelKey];
+    if (!entry) {
+        entry = { mapLine: parsed.mapLine, targetDur: parsed.targetDur, version: parsed.version, segments: [], seen: {}, seqBase: 1 };
+        this.byChannel[channelKey] = entry;
+    }
+    if (parsed.mapLine) entry.mapLine = parsed.mapLine;
+    entry.targetDur = parsed.targetDur;
+    entry.version = parsed.version;
+
+    for (var i = 0; i < parsed.segments.length; i++) {
+        var s = parsed.segments[i];
+        if (!entry.seen[s.uri]) {
+            entry.seen[s.uri] = true;
+            entry.segments.push(s);
+        }
+    }
+    while (entry.segments.length > MAX_HISTORY_SEGMENTS) {
+        var dropped = entry.segments.shift();
+        delete entry.seen[dropped.uri];
+        entry.seqBase++;
+    }
+};
+
+SegmentRingBuffer.prototype.buildResumePlaylist = function (channelKey, resumeFromMs) {
+    var entry = this.byChannel[channelKey];
+    if (!entry || entry.segments.length === 0) return null;
+
+    var startIdx = 0;
+    for (var i = 0; i < entry.segments.length; i++) {
+        if (entry.segments[i].dateMs >= resumeFromMs - 2500) {
+            startIdx = i;
+            break;
+        }
+    }
+    var slice = entry.segments.slice(startIdx);
+    if (slice.length === 0) slice = entry.segments.slice(-4);
+
+    var out = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:' + entry.version,
+        '#EXT-X-TARGETDURATION:' + entry.targetDur,
+        '#EXT-X-MEDIA-SEQUENCE:' + (entry.seqBase + startIdx)
+    ];
+    if (entry.mapLine) out.push(entry.mapLine);
+    for (var j = 0; j < slice.length; j++) {
+        if (slice[j].dateLine) out.push(slice[j].dateLine);
+        out.push(slice[j].extinf);
+        out.push(slice[j].uri);
+    }
+    return out.join('\n') + '\n';
+};
+
 // ---- Local HTTP Proxy Server -------------------------------------------------
 
 function createProxyServer(options) {
@@ -462,6 +567,7 @@ function createProxyServer(options) {
     var sidCounter = 1;
     var backupResolver = new BackupStreamResolver();
     var timelineNormalizer = new adblock.HlsTimelineNormalizer(32);
+    var segmentBuffer = new SegmentRingBuffer();
     var serverPort = 0;
 
     function pruneSessions() {
@@ -643,14 +749,9 @@ function createProxyServer(options) {
             if (!channel) return sendJson(res, 400, { error: 'Missing channel' });
             var adBlockOn = q.adBlock !== '0';
             var lowLatency = q.lowLatency === '1';
+            var requestedType = (q.playerType || PRIMARY_PLAYER_TYPE).toLowerCase();
 
-            // Always mint PlaybackAccessToken anonymously (matches core/PlaybackTokenMintAnonymityTest):
-            // sending a third-party app OAuth token with Twitch's web GQL Client-ID causes rejections.
-            return resolveMasterPlaylist(channel, null, PRIMARY_PLAYER_TYPE, 10000, function (err, master) {
-                if (err) {
-                    var status = err.statusCode === 404 ? 404 : 502;
-                    return sendJson(res, status, { error: err.message });
-                }
+            function finishOpen(master) {
                 var sid = 's' + (sidCounter++) + '_' + Date.now();
                 sessions[sid] = {
                     sid: sid,
@@ -689,6 +790,49 @@ function createProxyServer(options) {
                     variants: variantList,
                     adBlockStatus: sessions[sid].adBlockStatus
                 });
+            }
+
+            // Always mint PlaybackAccessToken anonymously (matches core/PlaybackTokenMintAnonymityTest).
+            // When adBlock is on, pre-probe the top variant for a preroll ad; if one is
+            // present, immediately try clean backup player types before handing the stream
+            // to the TV so initial load never hits a preroll stall.
+            return resolveMasterPlaylist(channel, null, requestedType, 8000, function (err, master) {
+                if (err) {
+                    var status = err.statusCode === 404 ? 404 : 502;
+                    return sendJson(res, status, { error: err.message });
+                }
+                if (!adBlockOn || !master.variants || master.variants.length === 0) {
+                    return finishOpen(master);
+                }
+
+                var topVariant = master.variants[0];
+                fetchUrl(topVariant.url, { timeout: 3500 }, function (pErr, pRes) {
+                    if (pErr || !pRes || pRes.status < 200 || pRes.status >= 300 || !adblock.AdMarkers.containsAds(pRes.body)) {
+                        return finishOpen(master);
+                    }
+                    // Preroll ad detected on primary! Try backup player types for a clean master.
+                    var tryTypes = [];
+                    for (var b = 0; b < BACKUP_PLAYER_TYPES.length; b++) {
+                        if (BACKUP_PLAYER_TYPES[b] !== requestedType) tryTypes.push(BACKUP_PLAYER_TYPES[b]);
+                    }
+                    var tIdx = 0;
+                    function tryNextMaster() {
+                        if (tIdx >= tryTypes.length) return finishOpen(master);
+                        var pt = tryTypes[tIdx++];
+                        resolveMasterPlaylist(channel, null, pt, 3500, function (bErr, bMaster) {
+                            if (bErr || !bMaster || !bMaster.variants || bMaster.variants.length === 0) {
+                                return tryNextMaster();
+                            }
+                            fetchUrl(bMaster.variants[0].url, { timeout: 3000 }, function (mErr, mRes) {
+                                if (!mErr && mRes && mRes.status >= 200 && mRes.status < 300 && !adblock.AdMarkers.containsAds(mRes.body)) {
+                                    return finishOpen(bMaster);
+                                }
+                                tryNextMaster();
+                            });
+                        });
+                    }
+                    tryNextMaster();
+                });
             });
         }
 
@@ -709,6 +853,9 @@ function createProxyServer(options) {
             var variant = session.variants[vIdx];
             if (!variant) return sendJson(res, 404, { error: 'Unknown variant' });
             var singleRendition = q.single === '1';
+            var resumeFromMs = parseInt(q.resumeFrom, 10);
+            if (isNaN(resumeFromMs) || resumeFromMs <= 0) resumeFromMs = 0;
+            var bufKey = session.channel + '|' + (variant.resolution || 'audio');
 
             var holdStartedAt = Date.now();
             var HOLD_POLL_MS = 2000;
@@ -724,14 +871,28 @@ function createProxyServer(options) {
                 if (removedCount) session.adSegmentsRemoved += removedCount;
                 var delay = estimateDelaySeconds(norm.content);
                 if (delay !== null) session.delaySec = delay;
+
+                // Record clean segments into the 90s rolling ring buffer for Aggressive Resume mode
+                if (status === 'AD_BLOCKED' || status === 'DISABLED') {
+                    segmentBuffer.record(bufKey, norm.content);
+                }
+
+                if (resumeFromMs > 0) {
+                    var resumed = segmentBuffer.buildResumePlaylist(bufKey, resumeFromMs);
+                    if (resumed) return sendHls(res, 200, resumed);
+                }
                 sendHls(res, 200, norm.content);
             }
 
-            function fetchAndClean() {
+            function fetchAndClean(retryCount) {
+                retryCount = retryCount || 0;
                 if (clientClosed) return;
-                fetchUrl(variant.url, { timeout: 8000 }, function (err, up) {
+                fetchUrl(variant.url, { timeout: 5000 }, function (err, up) {
                     if (clientClosed) return;
                     if (err || up.status < 200 || up.status >= 300) {
+                        if (retryCount < 1 && (!up || up.status >= 500)) {
+                            return setTimeout(function () { fetchAndClean(retryCount + 1); }, 350);
+                        }
                         session.adBlockStatus = 'AD_BLOCK_OFF';
                         res.writeHead(up ? up.status : 502);
                         return res.end('Upstream variant error');

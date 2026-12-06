@@ -21,9 +21,9 @@ var PRIMARY_PLAYER_TYPE = 'popout';
 // 2. android/autoplay (360p, stays live & ad-free through long midrolls when all web player types have ads!)
 // 3. web/site (last resort)
 var BACKUP_PROFILES = [
-    { platform: 'web', playerType: 'embed' },
-    { platform: 'android', playerType: 'autoplay' },
-    { platform: 'web', playerType: 'site' }
+    { platform: 'web', playerType: 'embed', clientId: GQL_CLIENT_ID },
+    { platform: 'android', playerType: 'autoplay', clientId: 'kd1unb4b3q4t58fwlpcbzcbnm76a8fp' },
+    { platform: 'web', playerType: 'site', clientId: GQL_CLIENT_ID }
 ];
 var BACKUP_CACHE_TTL_MS = 90000;
 var BACKUP_FAIL_BACKOFF_MS = 15000;
@@ -157,7 +157,7 @@ function fetchPlaybackToken(params, callback) {
         }
     });
     var headers = {
-        'Client-ID': GQL_CLIENT_ID,
+        'Client-ID': params.clientId || GQL_CLIENT_ID,
         'Content-Type': 'application/json'
     };
     if (params.oauthToken) {
@@ -220,13 +220,14 @@ function buildVodMasterUrl(vodId, tok) {
         '&supported_codecs=avc1';
 }
 
-function resolveMasterPlaylist(channelLogin, oauthToken, playerType, timeoutMs, callback, platform) {
+function resolveMasterPlaylist(channelLogin, oauthToken, playerType, timeoutMs, callback, platform, clientId) {
     fetchPlaybackToken({
         isLive: true,
         isVod: false,
         login: channelLogin.toLowerCase(),
         playerType: playerType || PRIMARY_PLAYER_TYPE,
         platform: platform || 'web',
+        clientId: clientId || GQL_CLIENT_ID,
         oauthToken: oauthToken || null,
         timeout: timeoutMs || 8000
     }, function (err, tok) {
@@ -271,7 +272,7 @@ BackupStreamResolver.prototype.resolveAdFree = function (channelLogin, resolutio
         var prof = BACKUP_PROFILES[idx++];
         var key = channelLogin + '|' + prof.platform + '|' + prof.playerType;
 
-        self._getMaster(key, channelLogin, prof.platform, prof.playerType, now, function (master) {
+        self._getMaster(key, channelLogin, prof.platform, prof.playerType, prof.clientId, now, function (master) {
             if (!master) return tryNext();
             var variantUrl = adblock.HlsMasterParser.selectVariantUrl(master, resolution, frameRate);
             if (!variantUrl) return tryNext();
@@ -295,7 +296,7 @@ BackupStreamResolver.prototype.resolveAdFree = function (channelLogin, resolutio
     tryNext();
 };
 
-BackupStreamResolver.prototype._getMaster = function (key, channelLogin, platform, playerType, now, callback) {
+BackupStreamResolver.prototype._getMaster = function (key, channelLogin, platform, playerType, clientId, now, callback) {
     var self = this;
     var cached = self.masterCache[key];
     if (cached && (now - cached.fetchedAt) < BACKUP_CACHE_TTL_MS) {
@@ -318,7 +319,7 @@ BackupStreamResolver.prototype._getMaster = function (key, channelLogin, platfor
         var keys = Object.keys(self.masterCache);
         if (keys.length > 24) delete self.masterCache[keys[0]];
         callback(res.rawContent);
-    }, platform);
+    }, platform, clientId);
 };
 
 // ---- Emotes cache (7TV, BTTV, FFZ) ------------------------------------------
@@ -933,23 +934,40 @@ function createProxyServer(options) {
                                     : backup.mediaPlaylist;
                                 return finalize(swapped, 'BACKUP:' + backup.playerType, 'AD_BLOCKED', 0);
                             }
-                            // Strategy 2: Strip ad pod locally
-                            try {
-                                var filtered = adblock.ManifestRewriter.filterPlaylist(raw);
-                                var stripped = adblock.TwitchPrefetch.strip(filtered.content);
-                                var st = filtered.containedAds ? 'AD_FILTERED' : 'AD_BLOCKED';
-                                // Hold empty preroll windows (mirrors core/MediaPlaylistCleaner holdEmptyWindows):
-                                // webOS native <video> permanently stalls if handed a 0-segment media playlist.
-                                if (adblock.segmentCount(stripped) === 0 && (Date.now() - holdStartedAt) < HOLD_MAX_MS) {
-                                    session.adBlockStatus = 'AD_FILTERED';
-                                    session.strategy = 'HOLD';
-                                    setTimeout(fetchAndClean, HOLD_POLL_MS);
-                                    return;
-                                }
-                                return finalize(stripped, 'STRIP', st, filtered.adSegmentsRemoved);
-                            } catch (stripErr) {
-                                return finalize(adblock.TwitchPrefetch.strip(raw), 'FAILED', 'AD_BLOCK_OFF', 0);
+                            // Strategy 2: Audio-only fallback so the streamer's live voice keeps playing
+                            // uninterrupted during long midroll ads when all video backups carry ads.
+                            var audioVariant = null;
+                            for (var av = 0; av < session.variants.length; av++) {
+                                if (session.variants[av].isAudioOnly) { audioVariant = session.variants[av]; break; }
                             }
+                            function fallbackStrip() {
+                                try {
+                                    var filtered = adblock.ManifestRewriter.filterPlaylist(raw);
+                                    var stripped = adblock.TwitchPrefetch.strip(filtered.content);
+                                    var st = filtered.containedAds ? 'AD_FILTERED' : 'AD_BLOCKED';
+                                    if (adblock.segmentCount(stripped) === 0 && (Date.now() - holdStartedAt) < HOLD_MAX_MS) {
+                                        session.adBlockStatus = 'AD_FILTERED';
+                                        session.strategy = 'HOLD';
+                                        setTimeout(function () { fetchAndClean(0); }, HOLD_POLL_MS);
+                                        return;
+                                    }
+                                    return finalize(stripped, 'STRIP', st, filtered.adSegmentsRemoved);
+                                } catch (stripErr) {
+                                    return finalize(adblock.TwitchPrefetch.strip(raw), 'FAILED', 'AD_BLOCK_OFF', 0);
+                                }
+                            }
+
+                            if (audioVariant && !variant.isAudioOnly) {
+                                return fetchUrl(audioVariant.url, { timeout: 3000 }, function (aErr, aRes) {
+                                    if (!aErr && aRes && aRes.status >= 200 && aRes.status < 300 &&
+                                        aRes.body && aRes.body.trim().indexOf('#EXTM3U') === 0 &&
+                                        !adblock.AdMarkers.containsAds(aRes.body)) {
+                                        return finalize(aRes.body, 'AUDIO_FALLBACK', 'AD_BLOCKED', 0);
+                                    }
+                                    fallbackStrip();
+                                });
+                            }
+                            return fallbackStrip();
                         }
                     );
                 });

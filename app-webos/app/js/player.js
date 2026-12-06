@@ -322,18 +322,17 @@
                 updateAdBlockPill(st.adBlockStatus);
                 updateDelayBadge(st.delaySec);
 
-                var video = el('video-element');
                 var holding = (st.strategy === 'HOLD');
+                var audioFallback = (st.strategy === 'AUDIO_FALLBACK');
                 state.isHoldingAd = holding;
                 if (holding) {
-                    if (video && !video.muted) {
-                        video.muted = true;
-                        state.mutedByAdHold = true;
-                    }
                     showStatus('Blocking ad...');
-                } else if (state.mutedByAdHold && video) {
-                    video.muted = false;
-                    state.mutedByAdHold = false;
+                } else if (audioFallback) {
+                    var pill = el('player-adblock-pill');
+                    if (pill) {
+                        pill.className = 'adblock-pill status-ok';
+                        pill.textContent = 'AD BLOCKED · AUDIO';
+                    }
                 }
 
                 // In Real-Time Live mode, prevent severe silent drift beyond 25s

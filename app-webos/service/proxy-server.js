@@ -16,7 +16,15 @@ var USHER_BASE = 'https://usher.ttvnw.net/api/channel/hls';
 var USHER_VOD_BASE = 'https://usher.ttvnw.net/vod';
 
 var PRIMARY_PLAYER_TYPE = 'popout';
-var BACKUP_PLAYER_TYPES = ['embed', 'site'];
+// Ordered vaft backup chain:
+// 1. web/embed (full Source/1080p60, usually ad-free)
+// 2. android/autoplay (360p, stays live & ad-free through long midrolls when all web player types have ads!)
+// 3. web/site (last resort)
+var BACKUP_PROFILES = [
+    { platform: 'web', playerType: 'embed' },
+    { platform: 'android', playerType: 'autoplay' },
+    { platform: 'web', playerType: 'site' }
+];
 var BACKUP_CACHE_TTL_MS = 90000;
 var BACKUP_FAIL_BACKOFF_MS = 15000;
 var BACKUP_TIMEOUT_MS = 3500;
@@ -26,9 +34,9 @@ var httpKeepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 16, keepA
 var httpsKeepAliveAgent = new https.Agent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 30000 });
 
 var PLAYBACK_ACCESS_TOKEN_QUERY =
-    'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) { ' +
-    'streamPlaybackAccessToken(channelName: $login, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) { value signature __typename } ' +
-    'videoPlaybackAccessToken(id: $vodID, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isVod) { value signature __typename } }';
+    'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!, $platform: String!) { ' +
+    'streamPlaybackAccessToken(channelName: $login, params: {platform: $platform, playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) { value signature __typename } ' +
+    'videoPlaybackAccessToken(id: $vodID, params: {platform: $platform, playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isVod) { value signature __typename } }';
 
 // ---- HTTP/HTTPS request helper (Node 6+ compatible, handles gzip/redirects) --
 
@@ -144,7 +152,8 @@ function fetchPlaybackToken(params, callback) {
             login: params.login || '',
             isVod: !!params.isVod,
             vodID: params.vodID || '',
-            playerType: params.playerType || PRIMARY_PLAYER_TYPE
+            playerType: params.playerType || PRIMARY_PLAYER_TYPE,
+            platform: params.platform || 'web'
         }
     });
     var headers = {
@@ -211,12 +220,13 @@ function buildVodMasterUrl(vodId, tok) {
         '&supported_codecs=avc1';
 }
 
-function resolveMasterPlaylist(channelLogin, oauthToken, playerType, timeoutMs, callback) {
+function resolveMasterPlaylist(channelLogin, oauthToken, playerType, timeoutMs, callback, platform) {
     fetchPlaybackToken({
         isLive: true,
         isVod: false,
         login: channelLogin.toLowerCase(),
         playerType: playerType || PRIMARY_PLAYER_TYPE,
+        platform: platform || 'web',
         oauthToken: oauthToken || null,
         timeout: timeoutMs || 8000
     }, function (err, tok) {
@@ -257,11 +267,11 @@ BackupStreamResolver.prototype.resolveAdFree = function (channelLogin, resolutio
     var idx = 0;
 
     function tryNext() {
-        if (idx >= BACKUP_PLAYER_TYPES.length) return callback(null, null);
-        var playerType = BACKUP_PLAYER_TYPES[idx++];
-        var key = channelLogin + '|' + playerType;
+        if (idx >= BACKUP_PROFILES.length) return callback(null, null);
+        var prof = BACKUP_PROFILES[idx++];
+        var key = channelLogin + '|' + prof.platform + '|' + prof.playerType;
 
-        self._getMaster(key, channelLogin, playerType, now, function (master) {
+        self._getMaster(key, channelLogin, prof.platform, prof.playerType, now, function (master) {
             if (!master) return tryNext();
             var variantUrl = adblock.HlsMasterParser.selectVariantUrl(master, resolution, frameRate);
             if (!variantUrl) return tryNext();
@@ -272,7 +282,10 @@ BackupStreamResolver.prototype.resolveAdFree = function (channelLogin, resolutio
                     return tryNext();
                 }
                 if (!adblock.AdMarkers.containsAds(res.body)) {
-                    return callback(null, { playerType: playerType, mediaPlaylist: res.body });
+                    return callback(null, {
+                        playerType: prof.platform + '/' + prof.playerType,
+                        mediaPlaylist: res.body
+                    });
                 }
                 tryNext();
             });
@@ -282,7 +295,7 @@ BackupStreamResolver.prototype.resolveAdFree = function (channelLogin, resolutio
     tryNext();
 };
 
-BackupStreamResolver.prototype._getMaster = function (key, channelLogin, playerType, now, callback) {
+BackupStreamResolver.prototype._getMaster = function (key, channelLogin, platform, playerType, now, callback) {
     var self = this;
     var cached = self.masterCache[key];
     if (cached && (now - cached.fetchedAt) < BACKUP_CACHE_TTL_MS) {
@@ -305,7 +318,7 @@ BackupStreamResolver.prototype._getMaster = function (key, channelLogin, playerT
         var keys = Object.keys(self.masterCache);
         if (keys.length > 24) delete self.masterCache[keys[0]];
         callback(res.rawContent);
-    });
+    }, platform);
 };
 
 // ---- Emotes cache (7TV, BTTV, FFZ) ------------------------------------------

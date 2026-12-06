@@ -4,7 +4,7 @@
 (function (global) {
     'use strict';
 
-    var RECONNECT_PLAYER_TYPES = ['embed', 'popout', 'thunderdome', 'site'];
+    var RECONNECT_PLAYER_TYPES = ['embed', 'popout'];
 
     var state = {
         open: false,
@@ -29,6 +29,7 @@
         mutedByAdHold: false,
         hasEverPlayed: false,
         lastVideoTime: -1,
+        lastBufferedEnd: -1,
         lastProgressAt: 0,
         lastPlayingWallMs: 0,
         lastRecoveryAt: 0,
@@ -253,6 +254,7 @@
         stopWatchdog();
         if (state.isVod) return;
         state.lastVideoTime = -1;
+        state.lastBufferedEnd = -1;
         state.lastProgressAt = Date.now();
         state.lastRecoveryAt = Date.now();
         state.reconnectAttempts = 0;
@@ -281,12 +283,24 @@
                 return;
             }
 
+            // If new segments are actively buffering in, do NOT yank the stream!
+            try {
+                if (video.buffered && video.buffered.length > 0) {
+                    var bEnd = video.buffered.end(video.buffered.length - 1);
+                    if (bEnd > state.lastBufferedEnd + 0.25) {
+                        state.lastBufferedEnd = bEnd;
+                        state.lastProgressAt = now;
+                        return;
+                    }
+                }
+            } catch (e) {}
+
             // While the proxy is actively holding a preroll/midroll ad window, stay patient
             if (state.isHoldingAd) return;
 
             var mode = getReconnectMode();
-            var initialThreshold = state.hasEverPlayed ? (mode === 'realtime' ? 3500 : 4500) : 6000;
-            var retryInterval = mode === 'realtime' ? 4500 : 5500;
+            var initialThreshold = state.hasEverPlayed ? (mode === 'realtime' ? 6500 : 8000) : 12000;
+            var retryInterval = mode === 'realtime' ? 12000 : 14000;
             var stalledMs = now - state.lastProgressAt;
             var sinceRecovery = now - state.lastRecoveryAt;
 
@@ -322,11 +336,11 @@
                     state.mutedByAdHold = false;
                 }
 
-                // In Real-Time Live mode, prevent silent drift beyond 14s
+                // In Real-Time Live mode, prevent severe silent drift beyond 25s
                 if (!holding && !state.userPaused && state.hasEverPlayed &&
                     getReconnectMode() === 'realtime' &&
-                    typeof st.delaySec === 'number' && st.delaySec > 14 &&
-                    (Date.now() - state.lastRecoveryAt) > 20000) {
+                    typeof st.delaySec === 'number' && st.delaySec > 25 &&
+                    (Date.now() - state.lastRecoveryAt) > 30000) {
                     state.lastRecoveryAt = Date.now();
                     var liveUrl = getActiveUrl(false);
                     if (liveUrl) {
@@ -577,8 +591,12 @@
         var video = el('video-element');
         if (video) {
             video.addEventListener('playing', function () {
+                state.lastProgressAt = Date.now();
                 if (!state.isHoldingAd) hideStatus();
             });
+            video.addEventListener('loadedmetadata', function () { state.lastProgressAt = Date.now(); });
+            video.addEventListener('loadeddata', function () { state.lastProgressAt = Date.now(); });
+            video.addEventListener('canplay', function () { state.lastProgressAt = Date.now(); });
             video.addEventListener('waiting', function () {
                 if (!state.userPaused && !state.isHoldingAd && state.reconnectAttempts === 0) {
                     showStatus('Buffering...');

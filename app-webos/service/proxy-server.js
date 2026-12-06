@@ -16,7 +16,7 @@ var USHER_BASE = 'https://usher.ttvnw.net/api/channel/hls';
 var USHER_VOD_BASE = 'https://usher.ttvnw.net/vod';
 
 var PRIMARY_PLAYER_TYPE = 'popout';
-var BACKUP_PLAYER_TYPES = ['embed', 'thunderdome', 'frontpage', 'site'];
+var BACKUP_PLAYER_TYPES = ['embed', 'site'];
 var BACKUP_CACHE_TTL_MS = 90000;
 var BACKUP_FAIL_BACKOFF_MS = 15000;
 var BACKUP_TIMEOUT_MS = 3500;
@@ -568,7 +568,13 @@ function createProxyServer(options) {
     var backupResolver = new BackupStreamResolver();
     var timelineNormalizer = new adblock.HlsTimelineNormalizer(32);
     var segmentBuffer = new SegmentRingBuffer();
+    var diagLog = [];
     var serverPort = 0;
+
+    function logDiag(type, msg) {
+        diagLog.push({ t: new Date().toISOString(), type: type, msg: msg });
+        if (diagLog.length > 60) diagLog.shift();
+    }
 
     function pruneSessions() {
         while (sessionOrder.length > 12) {
@@ -656,6 +662,10 @@ function createProxyServer(options) {
 
         if (pathname === '/health') {
             return sendJson(res, 200, { ok: true, port: serverPort, version: '1.18.0' });
+        }
+
+        if (pathname === '/diag') {
+            return sendJson(res, 200, { ok: true, events: diagLog });
         }
 
         // ---- GQL Proxy ----
@@ -792,47 +802,17 @@ function createProxyServer(options) {
                 });
             }
 
-            // Always mint PlaybackAccessToken anonymously (matches core/PlaybackTokenMintAnonymityTest).
-            // When adBlock is on, pre-probe the top variant for a preroll ad; if one is
-            // present, immediately try clean backup player types before handing the stream
-            // to the TV so initial load never hits a preroll stall.
+            // Fast open: resolve master immediately (no blocking pre-probe loop).
+            // Ad blocking happens per-variant with instant backup swap.
+            var openStart = Date.now();
             return resolveMasterPlaylist(channel, null, requestedType, 8000, function (err, master) {
                 if (err) {
+                    logDiag('OPEN_ERR', channel + ' (' + requestedType + ') ' + err.message + ' ' + (Date.now() - openStart) + 'ms');
                     var status = err.statusCode === 404 ? 404 : 502;
                     return sendJson(res, status, { error: err.message });
                 }
-                if (!adBlockOn || !master.variants || master.variants.length === 0) {
-                    return finishOpen(master);
-                }
-
-                var topVariant = master.variants[0];
-                fetchUrl(topVariant.url, { timeout: 3500 }, function (pErr, pRes) {
-                    if (pErr || !pRes || pRes.status < 200 || pRes.status >= 300 || !adblock.AdMarkers.containsAds(pRes.body)) {
-                        return finishOpen(master);
-                    }
-                    // Preroll ad detected on primary! Try backup player types for a clean master.
-                    var tryTypes = [];
-                    for (var b = 0; b < BACKUP_PLAYER_TYPES.length; b++) {
-                        if (BACKUP_PLAYER_TYPES[b] !== requestedType) tryTypes.push(BACKUP_PLAYER_TYPES[b]);
-                    }
-                    var tIdx = 0;
-                    function tryNextMaster() {
-                        if (tIdx >= tryTypes.length) return finishOpen(master);
-                        var pt = tryTypes[tIdx++];
-                        resolveMasterPlaylist(channel, null, pt, 3500, function (bErr, bMaster) {
-                            if (bErr || !bMaster || !bMaster.variants || bMaster.variants.length === 0) {
-                                return tryNextMaster();
-                            }
-                            fetchUrl(bMaster.variants[0].url, { timeout: 3000 }, function (mErr, mRes) {
-                                if (!mErr && mRes && mRes.status >= 200 && mRes.status < 300 && !adblock.AdMarkers.containsAds(mRes.body)) {
-                                    return finishOpen(bMaster);
-                                }
-                                tryNextMaster();
-                            });
-                        });
-                    }
-                    tryNextMaster();
-                });
+                logDiag('OPEN_OK', channel + ' (' + requestedType + ') variants=' + master.variants.length + ' ' + (Date.now() - openStart) + 'ms');
+                return finishOpen(master);
             });
         }
 
@@ -859,7 +839,7 @@ function createProxyServer(options) {
 
             var holdStartedAt = Date.now();
             var HOLD_POLL_MS = 2000;
-            var HOLD_MAX_MS = 28000;
+            var HOLD_MAX_MS = 16000;
             var clientClosed = false;
             req.on('close', function () { clientClosed = true; });
 
@@ -871,6 +851,9 @@ function createProxyServer(options) {
                 if (removedCount) session.adSegmentsRemoved += removedCount;
                 var delay = estimateDelaySeconds(norm.content);
                 if (delay !== null) session.delaySec = delay;
+                logDiag('VARIANT', session.channel + ' ' + (variant.resolution || 'audio') +
+                    ' ' + strategy + ' segs=' + adblock.segmentCount(norm.content) +
+                    ' delay=' + (delay !== null ? delay : '?') + 's ' + (Date.now() - holdStartedAt) + 'ms');
 
                 // Record clean segments into the 90s rolling ring buffer for Aggressive Resume mode
                 if (status === 'AD_BLOCKED' || status === 'DISABLED') {

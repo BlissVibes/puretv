@@ -21,6 +21,10 @@ var BACKUP_CACHE_TTL_MS = 90000;
 var BACKUP_FAIL_BACKOFF_MS = 15000;
 var BACKUP_TIMEOUT_MS = 3500;
 
+// Persistent Keep-Alive agents eliminate TCP + TLS re-handshakes on every 2s HLS refresh.
+var httpKeepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 30000 });
+var httpsKeepAliveAgent = new https.Agent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 30000 });
+
 var PLAYBACK_ACCESS_TOKEN_QUERY =
     'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) { ' +
     'streamPlaybackAccessToken(channelName: $login, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) { value signature __typename } ' +
@@ -61,7 +65,8 @@ function fetchUrl(targetUrl, options, callback) {
         port: parsed.port || (isHttps ? 443 : 80),
         path: parsed.path,
         method: method,
-        headers: headers
+        headers: headers,
+        agent: isHttps ? httpsKeepAliveAgent : httpKeepAliveAgent
     };
 
     var done = false;
@@ -568,6 +573,7 @@ function createProxyServer(options) {
     var backupResolver = new BackupStreamResolver();
     var timelineNormalizer = new adblock.HlsTimelineNormalizer(32);
     var segmentBuffer = new SegmentRingBuffer();
+    var lastGoodVariant = {};
     var diagLog = [];
     var serverPort = 0;
 
@@ -858,6 +864,7 @@ function createProxyServer(options) {
                 // Record clean segments into the 90s rolling ring buffer for Aggressive Resume mode
                 if (status === 'AD_BLOCKED' || status === 'DISABLED') {
                     segmentBuffer.record(bufKey, norm.content);
+                    lastGoodVariant[variant.url] = { content: norm.content, at: Date.now() };
                 }
 
                 if (resumeFromMs > 0) {
@@ -875,6 +882,11 @@ function createProxyServer(options) {
                     if (err || up.status < 200 || up.status >= 300) {
                         if (retryCount < 1 && (!up || up.status >= 500)) {
                             return setTimeout(function () { fetchAndClean(retryCount + 1); }, 350);
+                        }
+                        var cached = lastGoodVariant[variant.url];
+                        if (cached && (Date.now() - cached.at) < 12000) {
+                            logDiag('VAR_CACHE', session.channel + ' served last-good playlist after upstream hiccup');
+                            return sendHls(res, 200, cached.content);
                         }
                         session.adBlockStatus = 'AD_BLOCK_OFF';
                         res.writeHead(up ? up.status : 502);

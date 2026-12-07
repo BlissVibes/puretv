@@ -5,6 +5,14 @@
     'use strict';
 
     var RECONNECT_PLAYER_TYPES = ['embed', 'popout'];
+    var MAX_AUTO_RETRIES = 2;
+
+    var MEDIA_ERR_NAMES = {
+        1: 'E_MEDIA_1_ABORTED',
+        2: 'E_MEDIA_2_NETWORK',
+        3: 'E_MEDIA_3_DECODE',
+        4: 'E_MEDIA_4_UNSUPPORTED'
+    };
 
     var state = {
         open: false,
@@ -26,15 +34,18 @@
         userPaused: false,
         offlineError: false,
         isHoldingAd: false,
-        mutedByAdHold: false,
         hasEverPlayed: false,
+        isWaiting: false,
+        waitingSince: 0,
+        lastStrategy: 'INIT',
         lastVideoTime: -1,
         lastBufferedEnd: -1,
         lastProgressAt: 0,
         lastPlayingWallMs: 0,
         lastRecoveryAt: 0,
         reconnectAttempts: 0,
-        reconnecting: false
+        reconnecting: false,
+        fatalError: false
     };
 
     function el(id) { return document.getElementById(id); }
@@ -206,43 +217,47 @@
         });
     }
 
-    function triggerRecovery(reason) {
+    function showErrorCode(code, detail) {
+        state.fatalError = true;
+        var video = el('video-element');
+        var rs = video ? video.readyState : -1;
+        var ns = video ? video.networkState : -1;
+        showStatus(code + ': ' + detail + ' [' + state.lastStrategy + ' rs=' + rs + ' ns=' + ns + '] — Press OK to retry or change Quality.');
+        showBars(false);
+        global.PureTvNav.focus(el('btn-play-pause'));
+    }
+
+    function triggerRecovery(reason, errCode) {
         if (!state.open || state.isVod || state.userPaused || state.offlineError || state.reconnecting) return;
         var video = el('video-element');
         if (!video) return;
+        // Never kill a video element that actually has frames ready to play!
+        if (reason !== 'video-error' && video.readyState >= 3 && !state.isWaiting) return;
+
         var mode = getReconnectMode();
         state.reconnectAttempts++;
         state.lastRecoveryAt = Date.now();
         var n = state.reconnectAttempts;
 
+        // Hard cap: NEVER cycle forever at a black screen. Show exact error code and stop.
+        if (n > MAX_AUTO_RETRIES) {
+            stopWatchdog();
+            showErrorCode(errCode || 'E_STALL_TIMEOUT', 'Stream stalled after ' + MAX_AUTO_RETRIES + ' retries (' + reason + ')');
+            return;
+        }
+
         if (mode === 'realtime') {
-            if (n === 1 && state.hasEverPlayed) {
-                showStatus('Snapping to live edge (#1)...');
-                try {
-                    if (video.buffered && video.buffered.length > 0) {
-                        var edge = video.buffered.end(video.buffered.length - 1);
-                        if (edge > video.currentTime + 0.3) video.currentTime = Math.max(0, edge - 0.5);
-                    }
-                    video.play();
-                } catch (e) {}
-            } else if (n === 2) {
+            if (n === 1) {
                 var freshUrl = getActiveUrl(false);
-                if (freshUrl) playUrl(freshUrl, 'Reconnecting live (#2)...');
+                if (freshUrl) playUrl(freshUrl, 'Reconnecting live (1/' + MAX_AUTO_RETRIES + ')...');
                 else performHardReconnect('realtime', n);
             } else {
                 performHardReconnect('realtime', n);
             }
         } else {
-            // Aggressive Resume (Keep Position) mode
-            if (n === 1 && state.hasEverPlayed) {
-                showStatus('Nudging buffer (#1)...');
-                try {
-                    if (!isNaN(video.currentTime)) video.currentTime = video.currentTime + 0.25;
-                    video.play();
-                } catch (e) {}
-            } else if (n === 2 && state.hasEverPlayed && state.lastPlayingWallMs > 0) {
+            if (n === 1 && state.hasEverPlayed && state.lastPlayingWallMs > 0) {
                 var resumeUrl = getActiveUrl(true);
-                if (resumeUrl) playUrl(resumeUrl, 'Resuming from cut (#2)...');
+                if (resumeUrl) playUrl(resumeUrl, 'Resuming from cut (1/' + MAX_AUTO_RETRIES + ')...');
                 else performHardReconnect('buffer', n);
             } else {
                 performHardReconnect('buffer', n);
@@ -257,29 +272,35 @@
         state.lastBufferedEnd = -1;
         state.lastProgressAt = Date.now();
         state.lastRecoveryAt = Date.now();
+        state.waitingSince = Date.now();
         state.reconnectAttempts = 0;
 
         state.watchdogTimer = setInterval(function () {
-            if (!state.open || state.isVod || state.userPaused || state.offlineError) return;
+            if (!state.open || state.isVod || state.userPaused || state.offlineError || state.reconnecting) return;
             var video = el('video-element');
             if (!video) return;
             var now = Date.now();
             var cur = video.currentTime;
+
+            // If playing with frames ready (readyState >= 3), stream is healthy even if webOS
+            // reports currentTime=0 on live HLS.
+            if (!video.paused && video.readyState >= 3 && !state.isWaiting) {
+                state.lastProgressAt = now;
+                state.lastPlayingWallMs = now;
+                state.hasEverPlayed = true;
+                state.reconnectAttempts = 0;
+                if (!state.isHoldingAd) hideStatus();
+                return;
+            }
 
             if (!isNaN(cur) && cur > 0 && Math.abs(cur - state.lastVideoTime) > 0.05) {
                 state.lastVideoTime = cur;
                 state.lastProgressAt = now;
                 state.lastPlayingWallMs = now;
                 state.hasEverPlayed = true;
-                if (state.reconnectAttempts > 0) {
-                    state.reconnectAttempts = 0;
-                    state.reconnecting = false;
-                }
-                if (state.mutedByAdHold) {
-                    video.muted = false;
-                    state.mutedByAdHold = false;
-                }
-                hideStatus();
+                state.isWaiting = false;
+                state.reconnectAttempts = 0;
+                if (!state.isHoldingAd) hideStatus();
                 return;
             }
 
@@ -295,19 +316,19 @@
                 }
             } catch (e) {}
 
-            // While the proxy is actively holding a preroll/midroll ad window, stay patient
+            // While the proxy is actively holding an ad window, don't thrash
             if (state.isHoldingAd) return;
 
             var mode = getReconnectMode();
-            var initialThreshold = state.hasEverPlayed ? (mode === 'realtime' ? 6500 : 8000) : 12000;
-            var retryInterval = mode === 'realtime' ? 12000 : 14000;
+            var stallThreshold = state.hasEverPlayed ? (mode === 'realtime' ? 8000 : 10000) : 15000;
+            var retryInterval = 15000;
             var stalledMs = now - state.lastProgressAt;
             var sinceRecovery = now - state.lastRecoveryAt;
 
-            if (state.reconnectAttempts === 0 && stalledMs >= initialThreshold) {
-                triggerRecovery('stall');
+            if (state.reconnectAttempts === 0 && stalledMs >= stallThreshold) {
+                triggerRecovery(state.hasEverPlayed ? 'mid-stall' : 'init-timeout', state.hasEverPlayed ? 'E_STALL_MID' : 'E_STALL_INIT');
             } else if (state.reconnectAttempts > 0 && sinceRecovery >= retryInterval) {
-                triggerRecovery('retry');
+                triggerRecovery('retry-timeout', 'E_STALL_RETRY');
             }
         }, 1000);
     }
@@ -324,6 +345,7 @@
 
                 var holding = (st.strategy === 'HOLD');
                 var audioFallback = (st.strategy === 'AUDIO_FALLBACK');
+                state.lastStrategy = st.strategy || 'UNKNOWN';
                 state.isHoldingAd = holding;
                 if (holding) {
                     showStatus('Blocking ad...');
@@ -357,6 +379,9 @@
     function playUrl(hlsUrl, statusLabel) {
         var video = el('video-element');
         if (!video) return;
+        state.lastProgressAt = Date.now();
+        state.isWaiting = true;
+        state.waitingSince = Date.now();
         showStatus(statusLabel || 'Buffering stream...');
         try {
             video.pause();
@@ -373,6 +398,7 @@
     }
 
     function applyQuality(choice) {
+        state.fatalError = false;
         state.selectedQuality = choice;
         var badge = el('player-quality-badge');
         if (choice === 'auto') {
@@ -385,6 +411,7 @@
                 playUrl(v.url);
             }
         }
+        if (!state.isVod && !state.watchdogTimer) startWatchdog();
     }
 
     function cycleQuality(step) {
@@ -436,6 +463,10 @@
         var video = el('video-element');
         var btn = el('btn-play-pause');
         if (!video) return;
+        if (state.fatalError && !state.isVod && state.streamInfo) {
+            openLive(state.streamInfo);
+            return;
+        }
         if (video.paused || state.userPaused) {
             state.userPaused = false;
             resetWatchdogProgress();
@@ -591,24 +622,32 @@
         if (video) {
             video.addEventListener('playing', function () {
                 state.lastProgressAt = Date.now();
+                state.isWaiting = false;
+                state.hasEverPlayed = true;
+                state.reconnectAttempts = 0;
                 if (!state.isHoldingAd) hideStatus();
             });
             video.addEventListener('loadedmetadata', function () { state.lastProgressAt = Date.now(); });
             video.addEventListener('loadeddata', function () { state.lastProgressAt = Date.now(); });
-            video.addEventListener('canplay', function () { state.lastProgressAt = Date.now(); });
+            video.addEventListener('canplay', function () {
+                state.lastProgressAt = Date.now();
+                state.isWaiting = false;
+            });
             video.addEventListener('waiting', function () {
+                state.isWaiting = true;
+                state.waitingSince = Date.now();
                 if (!state.userPaused && !state.isHoldingAd && state.reconnectAttempts === 0) {
                     showStatus('Buffering...');
                 }
             });
             video.addEventListener('error', function () {
                 if (!state.open) return;
+                var code = video.error ? video.error.code : 0;
+                var codeName = MEDIA_ERR_NAMES[code] || ('E_MEDIA_' + code);
                 if (!state.isVod && !state.offlineError) {
-                    // Never sit dead on a playback error: furiously trigger reconnect!
-                    triggerRecovery('video-error');
+                    triggerRecovery('video-error', codeName);
                 } else {
-                    showStatus('Stream playback error. Press OK to retry or change quality.');
-                    showBars(false);
+                    showErrorCode(codeName, 'Video decoder error');
                 }
             });
         }
@@ -646,8 +685,10 @@
         state.userPaused = false;
         state.offlineError = false;
         state.isHoldingAd = false;
-        state.mutedByAdHold = false;
         state.hasEverPlayed = false;
+        state.isWaiting = true;
+        state.fatalError = false;
+        state.lastStrategy = 'INIT';
         state.lastPlayingWallMs = 0;
         state.selectedQuality = 'auto';
         stopWatchdog();
@@ -702,9 +743,7 @@
                     showStatus((stream.userName || stream.userLogin) + ' is offline right now. Press Back to refresh.');
                     showBars(false);
                 } else {
-                    // Transient open failure: start watchdog so it retries automatically
-                    showStatus('Retrying connection...');
-                    startWatchdog();
+                    showErrorCode('E_OPEN_FAIL', err.message || 'Proxy open failed');
                 }
                 return;
             }
@@ -774,10 +813,6 @@
 
         var video = el('video-element');
         if (video) {
-            if (state.mutedByAdHold) {
-                video.muted = false;
-                state.mutedByAdHold = false;
-            }
             try {
                 video.pause();
                 video.removeAttribute('src');

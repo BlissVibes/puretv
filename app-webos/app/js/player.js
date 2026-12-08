@@ -34,6 +34,7 @@
         userPaused: false,
         offlineError: false,
         isHoldingAd: false,
+        holdingAdSince: 0,
         hasEverPlayed: false,
         isWaiting: false,
         waitingSince: 0,
@@ -343,17 +344,33 @@
                 updateAdBlockPill(st.adBlockStatus);
                 updateDelayBadge(st.delaySec);
 
+                var wasHolding = state.isHoldingAd;
                 var holding = (st.strategy === 'HOLD');
                 var audioFallback = (st.strategy === 'AUDIO_FALLBACK');
                 state.lastStrategy = st.strategy || 'UNKNOWN';
                 state.isHoldingAd = holding;
                 if (holding) {
-                    showStatus('Blocking ad...');
-                } else if (audioFallback) {
-                    var pill = el('player-adblock-pill');
-                    if (pill) {
-                        pill.className = 'adblock-pill status-ok';
-                        pill.textContent = 'AD BLOCKED · AUDIO';
+                    if (!wasHolding) state.holdingAdSince = Date.now();
+                    var holdSec = Math.max(1, Math.round((Date.now() - state.holdingAdSince) / 1000));
+                    showStatus('Blocking ad... (' + holdSec + 's)');
+                } else {
+                    if (wasHolding) {
+                        state.holdingAdSince = 0;
+                        state.lastProgressAt = Date.now();
+                        var video = el('video-element');
+                        if (state.isWaiting || (video && video.readyState < 3)) {
+                            var resumeLiveUrl = getActiveUrl(false);
+                            if (resumeLiveUrl) playUrl(resumeLiveUrl, 'Ad finished — resuming live...');
+                        } else {
+                            hideStatus();
+                        }
+                    }
+                    if (audioFallback) {
+                        var pill = el('player-adblock-pill');
+                        if (pill) {
+                            pill.className = 'adblock-pill status-ok';
+                            pill.textContent = 'AD BLOCKED · AUDIO';
+                        }
                     }
                 }
 

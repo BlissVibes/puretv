@@ -18,10 +18,12 @@ var USHER_VOD_BASE = 'https://usher.ttvnw.net/vod';
 var PRIMARY_PLAYER_TYPE = 'popout';
 // Ordered vaft backup chain:
 // 1. web/embed (full Source/1080p60, usually ad-free)
-// 2. android/autoplay (360p, stays live & ad-free through long midrolls when all web player types have ads!)
-// 3. web/site (last resort)
+// 2. web/autoplay (classic VAFT 360p clean fallback using web GQL client ID)
+// 3. android/autoplay (mobile client ID fallback)
+// 4. web/site (last resort)
 var BACKUP_PROFILES = [
     { platform: 'web', playerType: 'embed', clientId: GQL_CLIENT_ID },
+    { platform: 'web', playerType: 'autoplay', clientId: GQL_CLIENT_ID },
     { platform: 'android', playerType: 'autoplay', clientId: 'kd1unb4b3q4t58fwlpcbzcbnm76a8fp' },
     { platform: 'web', playerType: 'site', clientId: GQL_CLIENT_ID }
 ];
@@ -859,7 +861,7 @@ function createProxyServer(options) {
 
             var holdStartedAt = Date.now();
             var HOLD_POLL_MS = 2000;
-            var HOLD_MAX_MS = 16000;
+            var HOLD_MAX_MS = 10000;
             var clientClosed = false;
             req.on('close', function () { clientClosed = true; });
 
@@ -945,11 +947,29 @@ function createProxyServer(options) {
                                     var filtered = adblock.ManifestRewriter.filterPlaylist(raw);
                                     var stripped = adblock.TwitchPrefetch.strip(filtered.content);
                                     var st = filtered.containedAds ? 'AD_FILTERED' : 'AD_BLOCKED';
-                                    if (adblock.segmentCount(stripped) === 0 && (Date.now() - holdStartedAt) < HOLD_MAX_MS) {
+                                    if (adblock.segmentCount(stripped) === 0) {
+                                        // NEVER return a 0-segment playlist to LG webOS <video> — it permanently
+                                        // kills the webOS HLS poller. Instead, per HLS RFC 8216 §6.3.4, return the
+                                        // last clean playlist unchanged after a short 2s pace so <video> stays alive
+                                        // and keeps polling until post-ad segments appear!
                                         session.adBlockStatus = 'AD_FILTERED';
                                         session.strategy = 'HOLD';
-                                        setTimeout(function () { fetchAndClean(0); }, HOLD_POLL_MS);
-                                        return;
+                                        var lastClean = lastGoodVariant[variant.url];
+                                        if (lastClean && lastClean.content) {
+                                            return setTimeout(function () {
+                                                if (clientClosed) return;
+                                                logDiag('AD_HOLD', session.channel + ' ' + (variant.resolution || 'audio') + ' holding last clean playlist');
+                                                sendHls(res, 200, lastClean.content);
+                                            }, HOLD_POLL_MS);
+                                        }
+                                        if ((Date.now() - holdStartedAt) < HOLD_MAX_MS) {
+                                            setTimeout(function () { fetchAndClean(0); }, HOLD_POLL_MS);
+                                            return;
+                                        }
+                                        // Preroll still 0 segments after 10s: return 503 instead of poisoned 0-seg M3U8
+                                        logDiag('AD_HOLD_TIMEOUT', session.channel + ' preroll 0 segments after ' + (Date.now() - holdStartedAt) + 'ms');
+                                        res.writeHead(503, { 'Retry-After': '2', 'Access-Control-Allow-Origin': '*' });
+                                        return res.end('Ad preroll still active');
                                     }
                                     return finalize(stripped, 'STRIP', st, filtered.adSegmentsRemoved);
                                 } catch (stripErr) {

@@ -16,20 +16,24 @@ var USHER_BASE = 'https://usher.ttvnw.net/api/channel/hls';
 var USHER_VOD_BASE = 'https://usher.ttvnw.net/vod';
 
 var PRIMARY_PLAYER_TYPE = 'popout';
-// Ordered vaft backup chain:
-// 1. web/embed (full Source/1080p60, usually ad-free)
-// 2. web/autoplay (classic VAFT 360p clean fallback using web GQL client ID)
-// 3. android/autoplay (mobile client ID fallback)
-// 4. web/site (last resort)
+// Ordered ad-skip backup chain (only invoked when primary popout playlist has ads):
+// 1. web/embed (direct Twitch 1080p60, usually ad-free)
+// 2. luminous-eu (non-ad region proxy -> full 1080p60 ad-free even during 3-min broadcaster midrolls!)
+// 3. luminous-as (secondary non-ad region proxy -> full 1080p60 ad-free)
+// 4. web/autoplay (direct Twitch 360p clean fallback)
+// 5. android/autoplay (direct mobile 360p clean fallback)
+// 6. web/site (last resort)
 var BACKUP_PROFILES = [
-    { platform: 'web', playerType: 'embed', clientId: GQL_CLIENT_ID },
-    { platform: 'web', playerType: 'autoplay', clientId: GQL_CLIENT_ID },
-    { platform: 'android', playerType: 'autoplay', clientId: 'kd1unb4b3q4t58fwlpcbzcbnm76a8fp' },
-    { platform: 'web', playerType: 'site', clientId: GQL_CLIENT_ID }
+    { type: 'gql', platform: 'web', playerType: 'embed', clientId: GQL_CLIENT_ID },
+    { type: 'proxy', name: 'luminous-eu', baseUrl: 'https://eu.luminous.dev/live/' },
+    { type: 'proxy', name: 'luminous-as', baseUrl: 'https://as.luminous.dev/live/' },
+    { type: 'gql', platform: 'web', playerType: 'autoplay', clientId: GQL_CLIENT_ID },
+    { type: 'gql', platform: 'android', playerType: 'autoplay', clientId: 'kd1unb4b3q4t58fwlpcbzcbnm76a8fp' },
+    { type: 'gql', platform: 'web', playerType: 'site', clientId: GQL_CLIENT_ID }
 ];
 var BACKUP_CACHE_TTL_MS = 90000;
 var BACKUP_FAIL_BACKOFF_MS = 15000;
-var BACKUP_TIMEOUT_MS = 3500;
+var BACKUP_TIMEOUT_MS = 4000;
 
 // Persistent Keep-Alive agents eliminate TCP + TLS re-handshakes on every 2s HLS refresh.
 var httpKeepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 30000 });
@@ -272,9 +276,10 @@ BackupStreamResolver.prototype.resolveAdFree = function (channelLogin, resolutio
     function tryNext() {
         if (idx >= BACKUP_PROFILES.length) return callback(null, null);
         var prof = BACKUP_PROFILES[idx++];
-        var key = channelLogin + '|' + prof.platform + '|' + prof.playerType;
+        var label = prof.type === 'proxy' ? prof.name : (prof.platform + '/' + prof.playerType);
+        var key = channelLogin + '|' + label;
 
-        self._getMaster(key, channelLogin, prof.platform, prof.playerType, prof.clientId, now, function (master) {
+        self._getMaster(key, channelLogin, prof, now, function (master) {
             if (!master) return tryNext();
             var variantUrl = adblock.HlsMasterParser.selectVariantUrl(master, resolution, frameRate);
             if (!variantUrl) return tryNext();
@@ -286,7 +291,7 @@ BackupStreamResolver.prototype.resolveAdFree = function (channelLogin, resolutio
                 }
                 if (!adblock.AdMarkers.containsAds(res.body)) {
                     return callback(null, {
-                        playerType: prof.platform + '/' + prof.playerType,
+                        playerType: label,
                         mediaPlaylist: res.body
                     });
                 }
@@ -298,7 +303,7 @@ BackupStreamResolver.prototype.resolveAdFree = function (channelLogin, resolutio
     tryNext();
 };
 
-BackupStreamResolver.prototype._getMaster = function (key, channelLogin, platform, playerType, clientId, now, callback) {
+BackupStreamResolver.prototype._getMaster = function (key, channelLogin, prof, now, callback) {
     var self = this;
     var cached = self.masterCache[key];
     if (cached && (now - cached.fetchedAt) < BACKUP_CACHE_TTL_MS) {
@@ -312,16 +317,31 @@ BackupStreamResolver.prototype._getMaster = function (key, channelLogin, platfor
     }
     delete self.failedAt[key];
 
-    resolveMasterPlaylist(channelLogin, null, playerType, BACKUP_TIMEOUT_MS, function (err, res) {
-        if (err || !res) {
+    function onMaster(err, rawMaster) {
+        if (err || !rawMaster) {
             self.failedAt[key] = Date.now();
             return callback(null);
         }
-        self.masterCache[key] = { master: res.rawContent, fetchedAt: Date.now() };
+        self.masterCache[key] = { master: rawMaster, fetchedAt: Date.now() };
         var keys = Object.keys(self.masterCache);
         if (keys.length > 24) delete self.masterCache[keys[0]];
-        callback(res.rawContent);
-    }, platform, clientId);
+        callback(rawMaster);
+    }
+
+    if (prof.type === 'proxy') {
+        var proxyUrl = prof.baseUrl + encodeURIComponent(channelLogin.toLowerCase()) +
+            '?allow_source=true&allow_audio_only=true&fast_bread=true';
+        return fetchUrl(proxyUrl, { timeout: BACKUP_TIMEOUT_MS }, function (err, res) {
+            if (err || res.status < 200 || res.status >= 300 || (res.body || '').trim().indexOf('#EXTM3U') !== 0) {
+                return onMaster(err || new Error('Proxy HTTP ' + (res && res.status)), null);
+            }
+            onMaster(null, res.body);
+        });
+    }
+
+    resolveMasterPlaylist(channelLogin, null, prof.playerType, BACKUP_TIMEOUT_MS, function (err, res) {
+        onMaster(err, res && res.rawContent);
+    }, prof.platform, prof.clientId);
 };
 
 // ---- Emotes cache (7TV, BTTV, FFZ) ------------------------------------------
@@ -795,6 +815,8 @@ function createProxyServer(options) {
                     adBlockStatus: adBlockOn ? 'UNKNOWN' : 'DISABLED',
                     strategy: 'CLEAN',
                     adSegmentsRemoved: 0,
+                    adRemainingSec: null,
+                    adEndsAtMs: 0,
                     delaySec: null
                 };
                 sessionOrder.push(sid);
@@ -917,10 +939,21 @@ function createProxyServer(options) {
                     }
 
                     if (!adblock.AdMarkers.containsAds(raw)) {
+                        session.adRemainingSec = null;
+                        session.adEndsAtMs = 0;
                         var cleanContent = session.lowLatency
                             ? adblock.TwitchPrefetch.liveEdge(raw, singleRendition)
                             : raw;
                         return finalize(cleanContent, 'CLEAN', 'AD_BLOCKED', 0);
+                    }
+
+                    // Estimate remaining ad duration from Twitch's HLS DATERANGE / CUE-OUT tags
+                    var estRem = adblock.AdMarkers.estimateAdRemainingSec(raw);
+                    if (estRem !== null && estRem > 0) {
+                        session.adRemainingSec = estRem;
+                        session.adEndsAtMs = Date.now() + estRem * 1000;
+                    } else if (session.adEndsAtMs > Date.now()) {
+                        session.adRemainingSec = Math.max(1, Math.ceil((session.adEndsAtMs - Date.now()) / 1000));
                     }
 
                     // Ad detected! Strategy 1: VAFT backup player-type swap
@@ -1000,11 +1033,20 @@ function createProxyServer(options) {
         if (pathname === '/stream/status' && req.method === 'GET') {
             var stSession = sessions[q.sid];
             if (!stSession) return sendJson(res, 404, { error: 'Unknown stream session' });
+            var liveRem = null;
+            if (stSession.strategy === 'HOLD' || stSession.strategy === 'STRIP') {
+                if (stSession.adEndsAtMs > Date.now()) {
+                    liveRem = Math.max(1, Math.ceil((stSession.adEndsAtMs - Date.now()) / 1000));
+                } else {
+                    liveRem = stSession.adRemainingSec;
+                }
+            }
             return sendJson(res, 200, {
                 adBlockStatus: stSession.adBlockStatus,
                 strategy: stSession.strategy,
                 delaySec: stSession.delaySec,
-                adSegmentsRemoved: stSession.adSegmentsRemoved
+                adSegmentsRemoved: stSession.adSegmentsRemoved,
+                adRemainingSec: liveRem
             });
         }
 

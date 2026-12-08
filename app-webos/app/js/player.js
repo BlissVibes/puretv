@@ -351,8 +351,12 @@
                 state.isHoldingAd = holding;
                 if (holding) {
                     if (!wasHolding) state.holdingAdSince = Date.now();
-                    var holdSec = Math.max(1, Math.round((Date.now() - state.holdingAdSince) / 1000));
-                    showStatus('Blocking ad... (' + holdSec + 's)');
+                    if (typeof st.adRemainingSec === 'number' && st.adRemainingSec > 0) {
+                        showStatus('Ad break — ' + st.adRemainingSec + 's remaining');
+                    } else {
+                        var holdSec = Math.max(1, Math.round((Date.now() - state.holdingAdSince) / 1000));
+                        showStatus('Blocking ad... (' + holdSec + 's)');
+                    }
                 } else {
                     if (wasHolding) {
                         state.holdingAdSince = 0;

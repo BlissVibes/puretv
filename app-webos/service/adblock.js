@@ -59,6 +59,58 @@ var AdMarkers = {
             if (containsIgnoreCase(playlist, AD_SIGNIFIERS[i])) return true;
         }
         return false;
+    },
+    estimateAdRemainingSec: function (playlist, nowMs) {
+        if (!playlist) return null;
+        nowMs = nowMs || Date.now();
+        var lines = splitLines(playlist);
+        var bestRemaining = null;
+        var cueDuration = null;
+
+        for (var i = 0; i < lines.length; i++) {
+            var line = lines[i].trim();
+            if (!line) continue;
+
+            // #EXT-X-CUE-OUT-CONT:ElapsedTime=12.0,Duration=30.0 or #EXT-X-CUE-OUT-CONT:12/30
+            if (startsWith(line, '#EXT-X-CUE-OUT-CONT:')) {
+                var slashMatch = /([0-9]*\.?[0-9]+)\s*\/\s*([0-9]*\.?[0-9]+)/.exec(line);
+                if (slashMatch) {
+                    var elap = parseFloat(slashMatch[1]);
+                    var tot = parseFloat(slashMatch[2]);
+                    if (!isNaN(elap) && !isNaN(tot) && tot > 0) {
+                        var rem = Math.max(1, Math.ceil(tot - elap));
+                        if (bestRemaining === null || rem > bestRemaining) bestRemaining = rem;
+                    }
+                }
+            } else if (isAdDateRange(line)) {
+                var colon = line.indexOf(':');
+                var attrs = parseAttributeList(colon >= 0 ? line.substring(colon + 1) : '');
+                var dur = parseFloat(attrs.DURATION || attrs['PLANNED-DURATION'] || attrs['X-TV-TWITCH-AD-POD-LENGTH'] || '');
+                var startIso = attrs['START-DATE'];
+                if (!isNaN(dur) && dur > 0) {
+                    if (startIso) {
+                        var startMs = Date.parse(startIso);
+                        if (!isNaN(startMs)) {
+                            var endMs = startMs + dur * 1000;
+                            var remMs = endMs - nowMs;
+                            if (remMs > 0 && remMs < 600000) {
+                                var remSec = Math.ceil(remMs / 1000);
+                                if (bestRemaining === null || remSec > bestRemaining) bestRemaining = remSec;
+                            }
+                        }
+                    } else if (cueDuration === null || dur > cueDuration) {
+                        cueDuration = Math.ceil(dur);
+                    }
+                }
+            } else if (startsWith(line, '#EXT-X-CUE-OUT:')) {
+                var d = parseCueOutDuration(line);
+                if (d !== null && d > 0 && (cueDuration === null || d > cueDuration)) {
+                    cueDuration = Math.ceil(d);
+                }
+            }
+        }
+
+        return bestRemaining !== null ? bestRemaining : cueDuration;
     }
 };
 

@@ -31,9 +31,9 @@ var BACKUP_PROFILES = [
     { type: 'gql', platform: 'android', playerType: 'autoplay', clientId: 'kd1unb4b3q4t58fwlpcbzcbnm76a8fp' },
     { type: 'gql', platform: 'web', playerType: 'site', clientId: GQL_CLIENT_ID }
 ];
-var BACKUP_CACHE_TTL_MS = 90000;
-var BACKUP_FAIL_BACKOFF_MS = 15000;
-var BACKUP_TIMEOUT_MS = 4000;
+var BACKUP_CACHE_TTL_MS = 600000; // 10 min: never expire a working Luminous/embed stream mid-ad!
+var BACKUP_FAIL_BACKOFF_MS = 5000;
+var BACKUP_TIMEOUT_MS = 6000;
 
 // Persistent Keep-Alive agents eliminate TCP + TLS re-handshakes on every 2s HLS refresh.
 var httpKeepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 30000 });
@@ -890,13 +890,20 @@ function createProxyServer(options) {
             function finalize(playlistContent, strategy, status, removedCount) {
                 if (clientClosed) return;
                 var norm = timelineNormalizer.normalize(variant.url, playlistContent);
+                var normSegs = adblock.segmentCount(norm.content);
+                if (normSegs === 0 && lastGoodVariant[variant.url] && lastGoodVariant[variant.url].content) {
+                    session.adBlockStatus = 'AD_FILTERED';
+                    session.strategy = 'HOLD';
+                    logDiag('AD_HOLD', session.channel + ' ' + (variant.resolution || 'audio') + ' prevented 0-seg normalized output');
+                    return sendHls(res, 200, lastGoodVariant[variant.url].content);
+                }
                 session.adBlockStatus = status;
                 session.strategy = strategy;
                 if (removedCount) session.adSegmentsRemoved += removedCount;
                 var delay = estimateDelaySeconds(norm.content);
                 if (delay !== null) session.delaySec = delay;
                 logDiag('VARIANT', session.channel + ' ' + (variant.resolution || 'audio') +
-                    ' ' + strategy + ' segs=' + adblock.segmentCount(norm.content) +
+                    ' ' + strategy + ' segs=' + normSegs +
                     ' delay=' + (delay !== null ? delay : '?') + 's ' + (Date.now() - holdStartedAt) + 'ms');
 
                 // Record clean segments into the 90s rolling ring buffer for Aggressive Resume mode

@@ -40,6 +40,7 @@
         waitingSince: 0,
         lastStrategy: 'INIT',
         lastVideoTime: -1,
+        lastDecodedFrames: -1,
         lastBufferedEnd: -1,
         lastProgressAt: 0,
         lastPlayingWallMs: 0,
@@ -232,8 +233,9 @@
         if (!state.open || state.isVod || state.userPaused || state.offlineError || state.reconnecting) return;
         var video = el('video-element');
         if (!video) return;
-        // Never kill a video element that actually has frames ready to play!
-        if (reason !== 'video-error' && video.readyState >= 3 && !state.isWaiting) return;
+        // Never kill a video element that actually has frames ready to play,
+        // UNLESS the watchdog explicitly detected a real frame/time freeze!
+        if (reason !== 'video-error' && reason !== 'frame-freeze' && video.readyState >= 3 && !state.isWaiting) return;
 
         var mode = getReconnectMode();
         state.reconnectAttempts++;
@@ -270,6 +272,7 @@
         stopWatchdog();
         if (state.isVod) return;
         state.lastVideoTime = -1;
+        state.lastDecodedFrames = -1;
         state.lastBufferedEnd = -1;
         state.lastProgressAt = Date.now();
         state.lastRecoveryAt = Date.now();
@@ -282,18 +285,22 @@
             if (!video) return;
             var now = Date.now();
             var cur = video.currentTime;
+            var frames = typeof video.webkitDecodedFrameCount === 'number' ? video.webkitDecodedFrameCount : -1;
 
-            // If playing with frames ready (readyState >= 3), stream is healthy even if webOS
-            // reports currentTime=0 on live HLS.
-            if (!video.paused && video.readyState >= 3 && !state.isWaiting) {
+            // 1. Best signal on LG webOS: decoded video frame counter is actively ticking!
+            if (frames > 0 && frames > state.lastDecodedFrames) {
+                state.lastDecodedFrames = frames;
+                if (!isNaN(cur) && cur > 0) state.lastVideoTime = cur;
                 state.lastProgressAt = now;
                 state.lastPlayingWallMs = now;
                 state.hasEverPlayed = true;
+                state.isWaiting = false;
                 state.reconnectAttempts = 0;
                 if (!state.isHoldingAd) hideStatus();
                 return;
             }
 
+            // 2. Second signal: currentTime is actively advancing!
             if (!isNaN(cur) && cur > 0 && Math.abs(cur - state.lastVideoTime) > 0.05) {
                 state.lastVideoTime = cur;
                 state.lastProgressAt = now;
@@ -305,17 +312,31 @@
                 return;
             }
 
-            // If new segments are actively buffering in, do NOT yank the stream!
-            try {
-                if (video.buffered && video.buffered.length > 0) {
-                    var bEnd = video.buffered.end(video.buffered.length - 1);
-                    if (bEnd > state.lastBufferedEnd + 0.25) {
-                        state.lastBufferedEnd = bEnd;
-                        state.lastProgressAt = now;
-                        return;
+            // 3. Fallback ONLY when webOS exposes neither decodedFrameCount nor currentTime (> 0):
+            //    trust readyState >= 3 && !isWaiting so we don't falsely kill healthy playback.
+            var hasFrameOrTimeSignal = (state.lastDecodedFrames > 0) || (state.lastVideoTime > 0);
+            if (!hasFrameOrTimeSignal && !video.paused && video.readyState >= 3 && !state.isWaiting) {
+                state.lastProgressAt = now;
+                state.lastPlayingWallMs = now;
+                state.hasEverPlayed = true;
+                state.reconnectAttempts = 0;
+                if (!state.isHoldingAd) hideStatus();
+                return;
+            }
+
+            // If new segments are actively buffering in during initial load, don't yank the stream
+            if (!state.hasEverPlayed) {
+                try {
+                    if (video.buffered && video.buffered.length > 0) {
+                        var bEnd = video.buffered.end(video.buffered.length - 1);
+                        if (bEnd > state.lastBufferedEnd + 0.25) {
+                            state.lastBufferedEnd = bEnd;
+                            state.lastProgressAt = now;
+                            return;
+                        }
                     }
-                }
-            } catch (e) {}
+                } catch (e) {}
+            }
 
             // While the proxy is actively holding an ad window, don't thrash
             if (state.isHoldingAd) return;
@@ -327,9 +348,10 @@
             var sinceRecovery = now - state.lastRecoveryAt;
 
             if (state.reconnectAttempts === 0 && stalledMs >= stallThreshold) {
-                triggerRecovery(state.hasEverPlayed ? 'mid-stall' : 'init-timeout', state.hasEverPlayed ? 'E_STALL_MID' : 'E_STALL_INIT');
+                var reason = state.hasEverPlayed ? (hasFrameOrTimeSignal ? 'frame-freeze' : 'mid-stall') : 'init-timeout';
+                triggerRecovery(reason, state.hasEverPlayed ? 'E_STALL_MID' : 'E_STALL_INIT');
             } else if (state.reconnectAttempts > 0 && sinceRecovery >= retryInterval) {
-                triggerRecovery('retry-timeout', 'E_STALL_RETRY');
+                triggerRecovery('frame-freeze', 'E_STALL_RETRY');
             }
         }, 1000);
     }
@@ -401,6 +423,8 @@
         var video = el('video-element');
         if (!video) return;
         state.lastProgressAt = Date.now();
+        state.lastDecodedFrames = -1;
+        state.lastVideoTime = -1;
         state.isWaiting = true;
         state.waitingSince = Date.now();
         showStatus(statusLabel || 'Buffering stream...');

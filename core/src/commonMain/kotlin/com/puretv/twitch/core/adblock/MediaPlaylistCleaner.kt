@@ -43,7 +43,7 @@ class MediaPlaylistCleaner(
     private val httpClient: HttpClient,
     private val nowMs: () -> Long,
     private val holdEmptyWindows: Boolean,
-    private val backupTimeoutMs: Long = 4_000,
+    private val backupTimeoutMs: Long = 6_000,
     private val holdPollMs: Long = 2_000,
     private val holdMaxMs: Long = 40_000,
     private val pause: suspend (Long) -> Unit = { delay(it) },

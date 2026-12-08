@@ -142,6 +142,7 @@ class HlsTimelineNormalizer(private val maxEntries: Int = 32) {
                 line.startsWith("#EXT-X-INDEPENDENT-SEGMENTS") ||
                 line.startsWith("#EXT-X-ALLOW-CACHE") ||
                 line.startsWith("#EXT-X-START") ||
+                line.startsWith("#EXT-X-MAP") ||
                 line.startsWith("#EXT-X-TWITCH-LIVE-SEQUENCE") ||
                 line.startsWith("#EXT-X-TWITCH-ELAPSED-SECS") ||
                 line.startsWith("#EXT-X-TWITCH-TOTAL-SECS") ||

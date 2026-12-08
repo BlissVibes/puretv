@@ -85,6 +85,9 @@ fun PlayerSettingsMenu(
     // Live streams: the delay readout beside LIVE (the same setting as Settings > Playback). Null hides it.
     showDelay: Boolean? = null,
     onShowDelayChange: (Boolean) -> Unit = {},
+    // Live streams: aggressive reconnect mode ("realtime" or "buffer"). Null hides it.
+    reconnectMode: String? = null,
+    onReconnectModeSelected: (String) -> Unit = {},
     // Live streams: how big chat reads (the same setting as Settings > Chat > Text size). Null hides it.
     chatTextSize: ChatTextSize? = null,
     onChatTextSizeSelected: (ChatTextSize) -> Unit = {},
@@ -124,6 +127,23 @@ fun PlayerSettingsMenu(
             SegmentedControl(ChatTextSize.entries.toList(), chatTextSize, { it.label }, onChatTextSizeSelected)
             Text(
                 "How big chat reads. Emotes and badges grow with the text.",
+                style = MaterialTheme.typography.bodySmall,
+                color = c.onSurfaceVariant,
+            )
+        }
+        if (reconnectMode != null) PlayerMenuSection("Aggressive reconnect") {
+            SegmentedControl(
+                listOf("realtime", "buffer"),
+                if (reconnectMode == "buffer") "buffer" else "realtime",
+                { if (it == "buffer") "Resume position" else "Real-time live" },
+                onReconnectModeSelected,
+            )
+            Text(
+                if (reconnectMode == "buffer") {
+                    "Furiously reconnects and resumes right where the stream cut out (up to 90s buffer)."
+                } else {
+                    "Furiously reconnects and snaps to the live edge so streams never hang or drift."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = c.onSurfaceVariant,
             )

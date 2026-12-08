@@ -65,6 +65,7 @@ class ManifestRewriter {
         var podDurationTarget = 0.0
         var consumedAdSeconds = 0.0
         var pendingSegmentSeconds = DEFAULT_AD_SEGMENT_SECONDS
+        var skipNextAmazonUri = false
 
         // Emit a single discontinuity at the splice, collapsing any run of
         // consecutive ones (e.g. a synthetic splice marker followed by Twitch's
@@ -94,14 +95,8 @@ class ManifestRewriter {
                     // content discontinuity.
                     cleaned += line
                 }
-                line.startsWith("#EXT-X-DATERANGE") && line.contains(AdMarkers.SIGNIFIER, ignoreCase = true) -> {
-                    // Match the SAME canonical `stitched` signifier the detector
-                    // (AdMarkers) uses, not the narrower `stitched-ad` literal: if
-                    // Twitch ever reformats the CLASS (it has before), the normal
-                    // pass would otherwise miss a pod the detector still flags,
-                    // leaning entirely on the mid-break fail-safe to catch it.
-                    // A repeated DATERANGE inside an already-open pod must not
-                    // reset progress — only (re)arm the duration target.
+                AdMarkers.isAdDateRange(line) -> {
+                    // Match all canonical ad DATERANGE signifiers.
                     if (!inAdBreak) {
                         inAdBreak = true
                         adSegmentsThisPod = 0
@@ -110,6 +105,17 @@ class ManifestRewriter {
                     parseDuration(line)?.let { podDurationTarget = maxOf(podDurationTarget, it) }
                     sawAdMarkers = true
                     // drop the marker itself
+                }
+                !inAdBreak && AdMarkers.isAmazonExtinf(line) -> {
+                    // Bare Amazon-tagged ad segment outside a DATERANGE/CUE-OUT bracket.
+                    skipNextAmazonUri = true
+                    sawAdMarkers = true
+                }
+                !inAdBreak && skipNextAmazonUri && isSegmentUri -> {
+                    skipNextAmazonUri = false
+                    removedSegments++
+                    lastRemovedSegmentIndex = rawSegmentIndex
+                    sawAdMarkers = true
                 }
                 line.startsWith("#EXT-X-CUE-OUT") -> {
                     // Covers #EXT-X-CUE-OUT and #EXT-X-CUE-OUT-CONT.
@@ -295,6 +301,7 @@ class ManifestRewriter {
                 line.startsWith("#EXT-X-INDEPENDENT-SEGMENTS") ||
                 line.startsWith("#EXT-X-ALLOW-CACHE") ||
                 line.startsWith("#EXT-X-START") ||
+                line.startsWith("#EXT-X-MAP") ||
                 line.startsWith("#EXT-X-TWITCH")
 
         fun parseExtinfSeconds(line: String): Double? =

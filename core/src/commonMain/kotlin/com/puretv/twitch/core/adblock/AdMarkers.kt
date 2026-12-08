@@ -22,7 +22,30 @@ object AdMarkers {
      * DATERANGE (audit AD-3: detection must agree with what [ManifestRewriter]
      * actually strips, or a pure-SCTE pod is detected as clean and served raw).
      */
-    val SIGNIFIERS: List<String> = listOf(SIGNIFIER, "#EXT-X-CUE-OUT")
+    val SIGNIFIERS: List<String> = listOf(
+        SIGNIFIER,
+        "#EXT-X-CUE-OUT",
+        "twitch-ad-commercial",
+        "X-TV-TWITCH-AD-",
+        "SCTE35-OUT",
+        ",Amazon",
+    )
+
+    /** True if [line] is an ad-opening `#EXT-X-DATERANGE` tag. */
+    fun isAdDateRange(line: String): Boolean =
+        line.startsWith("#EXT-X-DATERANGE") && (
+            line.contains(SIGNIFIER, ignoreCase = true) ||
+                line.contains("twitch-ad-commercial", ignoreCase = true) ||
+                line.contains("X-TV-TWITCH-AD-", ignoreCase = true) ||
+                line.contains("SCTE35-OUT", ignoreCase = true)
+            )
+
+    /** True if [line] is an `#EXTINF` explicitly tagged as an Amazon ad segment. */
+    fun isAmazonExtinf(line: String): Boolean =
+        line.startsWith("#EXTINF:") && (
+            line.contains(",amazon", ignoreCase = true) ||
+                line.contains("amazon|", ignoreCase = true)
+            )
 
     /** True if [playlist] (a media playlist) currently contains an ad pod. */
     fun containsAds(playlist: String): Boolean =

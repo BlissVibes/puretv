@@ -755,21 +755,24 @@ class StreamViewModel(
             }
         }
         scope.launch {
-            // libVLC can remain in PLAYING after its HLS demuxer has stopped
-            // advancing, so no error callback reaches the UI. Detect that exact
-            // state and perform the same fresh local-URL load that previously
-            // required leaving and re-entering the stream manually.
+            // Dual-mode aggressive reconnect watchdog: checks every 1s so a stalled
+            // or hung stream recovers furiously instead of buffering endlessly.
             while (true) {
-                delay(2_000)
+                delay(1_000)
                 val url = _state.value.playableUrl
-                if (url == null) {
+                if (url == null || _state.value.fatalError != null) {
                     playbackStallWatchdog.reset()
                     continue
                 }
-                if (playbackStallWatchdog.sample(vlcPlayer.status.value, System.currentTimeMillis())) {
-                    // A stalled session should not be reused: mint a fresh one.
+                val mode = settingsStore.settings.value.reconnectMode
+                val status = vlcPlayer.status.value
+                // If the viewer explicitly paused, don't fight them.
+                val userPaused = !status.isPlaying && !status.isBuffering && status.error == null && status.positionMs > 0L
+                if (playbackStallWatchdog.sample(status, System.currentTimeMillis(), mode = mode, userPaused = userPaused)) {
                     playableStreamCache.invalidate(channelLogin)
-                    startPlayback(url)
+                    val resumeFrom = if (mode == "buffer") playbackStallWatchdog.lastPlayingWallMs else 0L
+                    val targetUrl = LocalStreamProxy.streamUrl(channelLogin, _state.value.currentQuality, resumeFromMs = resumeFrom)
+                    startPlayback(targetUrl)
                 }
             }
         }
@@ -843,6 +846,9 @@ class StreamViewModel(
 
     fun setShowLiveDelay(on: Boolean) =
         settingsStore.updateSettings { it.copy(showLiveDelay = on) }
+
+    fun setReconnectMode(mode: String) =
+        settingsStore.updateSettings { it.copy(reconnectMode = if (mode == "buffer") "buffer" else "realtime") }
 
     /** A quality picked in the player: played now and kept for next time (see [StreamQuality.preferenceFor]). */
     fun setQuality(quality: StreamQuality) {
@@ -1113,6 +1119,9 @@ class SettingsViewModel(
 
     fun setShowLiveDelay(enabled: Boolean) =
         settingsStore.updateSettings { it.copy(showLiveDelay = enabled) }
+
+    fun setReconnectMode(mode: String) =
+        settingsStore.updateSettings { it.copy(reconnectMode = if (mode == "buffer") "buffer" else "realtime") }
 
     fun setAudioNormalizer(enabled: Boolean) {
         settingsStore.updateSettings { it.copy(audioNormalizer = enabled) }

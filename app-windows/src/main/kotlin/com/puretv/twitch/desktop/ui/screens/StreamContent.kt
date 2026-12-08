@@ -675,6 +675,8 @@ private fun StreamScreen(
                             onLowLatencyChange = viewModel::setLowLatency,
                             showDelay = appSettings.showLiveDelay,
                             onShowDelayChange = viewModel::setShowLiveDelay,
+                            reconnectMode = appSettings.reconnectMode,
+                            onReconnectModeSelected = viewModel::setReconnectMode,
                             chatTextSize = ChatTextSize.from(appSettings.chatFontSize),
                             onChatTextSizeSelected = viewModel::setChatTextSize,
                         )

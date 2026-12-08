@@ -42,15 +42,15 @@ class BackupStreamResolver(
      * vaft's `BackupPlayerTypes` (minus `autoplay`, which needs
      * `platform=android` and only yields 360p).
      */
-    private val backupPlayerTypes: List<String> = listOf("embed", "site"),
-    private val cacheTtlMs: Long = 90_000,
+    private val backupPlayerTypes: List<String> = listOf("embed", "luminous-eu", "luminous-as", "autoplay", "site"),
+    private val cacheTtlMs: Long = 600_000,
     /**
      * How long a failed mint or master fetch is remembered. Without it, an ad
      * break where a backup type keeps failing re-minted a token on every ~2s
      * playlist refresh: extra GQL calls for Twitch to notice, and extra time
      * holding up the refresh while each attempt timed out.
      */
-    private val failureBackoffMs: Long = 15_000,
+    private val failureBackoffMs: Long = 5_000,
     /**
      * Hard cap on cached masters. Only the active channel's entries matter, so a
      * small cap is plenty; without it the map grew one entry per
@@ -126,7 +126,18 @@ class BackupStreamResolver(
             }
         }
         val master = runCatching {
-            streamResolver.resolveMasterPlaylist(channelLogin, oauthToken, playerType).rawContent
+            val proxyBase = when (playerType) {
+                "luminous-eu" -> "https://eu.luminous.dev/live/"
+                "luminous-as" -> "https://as.luminous.dev/live/"
+                else -> null
+            }
+            if (proxyBase != null) {
+                val url = "${proxyBase}${channelLogin.lowercase()}?allow_source=true&allow_audio_only=true&fast_bread=true"
+                val response = httpClient.get(url)
+                response.bodyAsText().takeIf { response.status.isSuccess() && it.trimStart().startsWith("#EXTM3U") }
+            } else {
+                streamResolver.resolveMasterPlaylist(channelLogin, oauthToken, playerType).rawContent
+            }
         }.getOrNull()
         cacheLock.withLock {
             if (master == null) {

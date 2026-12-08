@@ -251,6 +251,8 @@ data class AppSettings(
     val lowLatencyMode: Boolean = true,
     // The live stream's delay ("5.87s") beside the LIVE badge. Desktop only for now.
     val showLiveDelay: Boolean = true,
+    // Aggressive reconnect mode: "realtime" (snap to live edge) or "buffer" (resume from cut).
+    val reconnectMode: String = "realtime",
     val upscalingMode: UpscalingMode = UpscalingMode.OFF,
     val playbackBackend: PlaybackBackend = PlaybackBackend.VLC,
     // Keep a stream's audio going after leaving the app, with a media

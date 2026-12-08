@@ -143,8 +143,14 @@ class LocalStreamProxy(
         const val HOST = "127.0.0.1"
 
         /** Builds the URL VLCJ should be pointed at for [channelLogin]/[quality]. */
-        fun streamUrl(channelLogin: String, quality: StreamQuality = StreamQuality.AUTO): String =
-            "http://$HOST:$PORT/stream?channel=$channelLogin&quality=${quality.name}"
+        fun streamUrl(
+            channelLogin: String,
+            quality: StreamQuality = StreamQuality.AUTO,
+            resumeFromMs: Long = 0L,
+        ): String = buildString {
+            append("http://$HOST:$PORT/stream?channel=$channelLogin&quality=${quality.name}")
+            if (resumeFromMs > 0L) append("&resumeFrom=$resumeFromMs")
+        }
 
         /**
          * The URL for a multi-stream tile: one rendition, the best one at or below
@@ -276,17 +282,17 @@ class LocalStreamProxy(
     // Mirrors vaft's window.simulateAds().
     private val simulateAds = AtomicBoolean(false)
 
-    // The ad-blocking rules shared with the phone and TV apps. VLC copes with an
-    // empty window on its own (and the stream screen has a stall watchdog), so
-    // the issue #22 hold is an ExoPlayer-only behaviour.
     private val cleaner = MediaPlaylistCleaner(
         adBlockEngine = adBlockEngine,
         backupStreamResolver = backupStreamResolver,
         httpClient = httpClient,
         nowMs = System::currentTimeMillis,
-        holdEmptyWindows = false,
+        holdEmptyWindows = true,
         lowLatency = lowLatency,
     )
+
+    // Rolling 90-second segment ring buffer per channel|resolution for Aggressive Resume mode.
+    private val segmentRing = DesktopSegmentRingBuffer()
 
     /**
      * Snapshot of one /stream resolution, captured so the user can inspect
@@ -323,6 +329,7 @@ class LocalStreamProxy(
                     val quality = runCatching { StreamQuality.valueOf(qualityParam ?: "AUTO") }.getOrDefault(StreamQuality.AUTO)
                     // Multi-stream tiles cap the picture by tile count (see TileQuality).
                     val capHeight = call.request.queryParameters["cap"]?.toIntOrNull()
+                    val resumeFromMs = call.request.queryParameters["resumeFrom"]?.toLongOrNull() ?: 0L
 
                     totalRequests.incrementAndGet()
                     streamFailures.remove(channel.lowercase())
@@ -368,7 +375,7 @@ class LocalStreamProxy(
                                 // CRITICAL: rewrite variant URLs so VLC fetches each per-quality
                                 // media playlist through us (ad-block choke point).
                                 val singleRendition = HlsMasterParser.parseVariants(qualityFiltered).size == 1
-                                val rewrittenMaster = rewriteVariantUrls(qualityFiltered, channel, singleRendition)
+                                val rewrittenMaster = rewriteVariantUrls(qualityFiltered, channel, singleRendition, resumeFromMs)
                                 lastSuccess.set(snapshot(channel, result, rewrittenMaster))
                                 call.respondText(
                                     text = rewrittenMaster,
@@ -506,7 +513,19 @@ class LocalStreamProxy(
                         if (cleaned.segmentsTrimmed > 0) {
                             variantTimelineSegmentsTrimmed.addAndGet(cleaned.segmentsTrimmed)
                         }
-                        val deliveredText = cleaned.content
+                        val cleanedText = cleaned.content
+                        val resumeFromMs = call.request.queryParameters["resumeFrom"]?.toLongOrNull() ?: 0L
+                        val ringKey = "${channel.lowercase()}|${resolution.ifBlank { "audio" }}"
+                        if (cleaned.strategy == MediaPlaylistCleaner.Strategy.CLEAN ||
+                            cleaned.strategy == MediaPlaylistCleaner.Strategy.BACKUP
+                        ) {
+                            segmentRing.record(ringKey, cleanedText)
+                        }
+                        val deliveredText = if (resumeFromMs > 0L) {
+                            segmentRing.buildResumePlaylist(ringKey, resumeFromMs) ?: cleanedText
+                        } else {
+                            cleanedText
+                        }
                         val strategy = cleaned.backupPlayerType
                             ?.let { "BACKUP_${it.uppercase()}" }
                             ?: cleaned.strategy.name
@@ -678,7 +697,12 @@ class LocalStreamProxy(
      * that ever changes a stream will fail loudly (VLC can't fetch a
      * relative URL with no base) rather than silently leak ads.
      */
-    private fun rewriteVariantUrls(masterPlaylist: String, channel: String, singleRendition: Boolean): String {
+    private fun rewriteVariantUrls(
+        masterPlaylist: String,
+        channel: String,
+        singleRendition: Boolean,
+        resumeFromMs: Long = 0L,
+    ): String {
         val out = StringBuilder(masterPlaylist.length + 512)
         var pendingResolution = ""
         var pendingFrameRate = ""
@@ -706,6 +730,7 @@ class LocalStreamProxy(
                     // VLC has no other rendition to switch to, so low latency may
                     // promote prefetch hints (see TwitchPrefetch).
                     if (singleRendition) out.append("&single=1")
+                    if (resumeFromMs > 0L) out.append("&resumeFrom=").append(resumeFromMs)
                     out.append('\n')
                     pendingResolution = ""
                     pendingFrameRate = ""
@@ -786,5 +811,97 @@ class LocalStreamProxy(
             ]
         }
         """.trimIndent()
+    }
+}
+
+/**
+ * Per-channel rolling 90-second HLS segment ring buffer so Aggressive Resume
+ * ("buffer") mode can rebuild a continuous playlist right from where playback cut out.
+ */
+internal class DesktopSegmentRingBuffer(private val maxSegments: Int = 45) {
+    private data class Segment(
+        val uri: String,
+        val extinf: String,
+        val dateLine: String?,
+        val dateMs: Long,
+    )
+
+    private class ChannelRing {
+        var mapLine: String? = null
+        var targetDur: String = "2"
+        var version: String = "3"
+        var seqBase: Long = 1L
+        val segments = ArrayDeque<Segment>()
+        val seen = HashSet<String>()
+    }
+
+    private val rings = HashMap<String, ChannelRing>()
+
+    @Synchronized
+    fun record(key: String, playlist: String) {
+        if (key.isBlank() || playlist.isBlank()) return
+        val ring = rings.getOrPut(key) { ChannelRing() }
+        var pendingDateLine: String? = null
+        var pendingDateMs: Long? = null
+        var pendingExtinf = "#EXTINF:2.000,live"
+        for (rawLine in playlist.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            when {
+                line.startsWith("#EXT-X-MAP:") -> ring.mapLine = line
+                line.startsWith("#EXT-X-TARGETDURATION:") ->
+                    ring.targetDur = line.substringAfter(':').trim().ifBlank { "2" }
+                line.startsWith("#EXT-X-VERSION:") ->
+                    ring.version = line.substringAfter(':').trim().ifBlank { "3" }
+                line.startsWith("#EXT-X-PROGRAM-DATE-TIME:") -> {
+                    pendingDateLine = line
+                    pendingDateMs = runCatching {
+                        java.time.Instant.parse(line.substringAfter(':').trim()).toEpochMilli()
+                    }.getOrNull()
+                }
+                line.startsWith("#EXTINF:") -> pendingExtinf = line
+                !line.startsWith("#") -> {
+                    if (ring.seen.add(line)) {
+                        ring.segments.addLast(
+                            Segment(
+                                uri = line,
+                                extinf = pendingExtinf,
+                                dateLine = pendingDateLine,
+                                dateMs = pendingDateMs ?: System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                    pendingDateLine = null
+                    pendingDateMs = null
+                    pendingExtinf = "#EXTINF:2.000,live"
+                }
+            }
+        }
+        while (ring.segments.size > maxSegments) {
+            val dropped = ring.segments.removeFirst()
+            ring.seen.remove(dropped.uri)
+            ring.seqBase++
+        }
+    }
+
+    @Synchronized
+    fun buildResumePlaylist(key: String, resumeFromMs: Long): String? {
+        val ring = rings[key] ?: return null
+        if (ring.segments.isEmpty()) return null
+        val list = ring.segments.toList()
+        val startIdx = list.indexOfFirst { it.dateMs >= resumeFromMs - 2_500L }.let { if (it >= 0) it else maxOf(0, list.size - 4) }
+        val slice = list.subList(startIdx, list.size)
+        return buildString {
+            append("#EXTM3U\n")
+            append("#EXT-X-VERSION:").append(ring.version).append('\n')
+            append("#EXT-X-TARGETDURATION:").append(ring.targetDur).append('\n')
+            append("#EXT-X-MEDIA-SEQUENCE:").append(ring.seqBase + startIdx).append('\n')
+            ring.mapLine?.let { append(it).append('\n') }
+            for (seg in slice) {
+                seg.dateLine?.let { append(it).append('\n') }
+                append(seg.extinf).append('\n')
+                append(seg.uri).append('\n')
+            }
+        }
     }
 }

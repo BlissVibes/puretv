@@ -124,6 +124,8 @@ fun SettingsContent(koin: Koin, onExit: () -> Unit) {
             onLowLatencyChange = viewModel::setLowLatency,
             showDelay = state.settings.showLiveDelay,
             onShowDelayChange = viewModel::setShowLiveDelay,
+            reconnectMode = state.settings.reconnectMode,
+            onReconnectModeChange = viewModel::setReconnectMode,
             audioNormalizer = state.settings.audioNormalizer,
             onAudioNormalizerChange = viewModel::setAudioNormalizer,
             audioLevelling = state.settings.audioLevelling,
@@ -346,6 +348,8 @@ private fun PlaybackPanel(
     onLowLatencyChange: (Boolean) -> Unit,
     showDelay: Boolean,
     onShowDelayChange: (Boolean) -> Unit,
+    reconnectMode: String,
+    onReconnectModeChange: (String) -> Unit,
     audioNormalizer: Boolean,
     onAudioNormalizerChange: (Boolean) -> Unit,
     audioLevelling: AudioLevelling,
@@ -381,6 +385,22 @@ private fun PlaybackPanel(
                 description = "How far behind live the stream is, shown beside the LIVE badge while watching.",
             ) {
                 ExpressiveSwitch(checked = showDelay, onCheckedChange = onShowDelayChange)
+            }
+            ExpressiveDivider(Modifier.padding(vertical = 24.dp))
+            SettingsRow(
+                label = "Aggressive reconnect",
+                description = if (reconnectMode == "buffer") {
+                    "Resume position: furiously reconnects and resumes right where the stream cut out (up to 90s buffer)."
+                } else {
+                    "Real-time live: furiously reconnects and snaps to the live edge so streams never hang or drift."
+                },
+            ) {
+                SegmentedToggle(
+                    options = listOf("realtime", "buffer"),
+                    selected = if (reconnectMode == "buffer") "buffer" else "realtime",
+                    label = { if (it == "buffer") "Resume position" else "Real-time live" },
+                    onSelect = onReconnectModeChange,
+                )
             }
             ExpressiveDivider(Modifier.padding(vertical = 24.dp))
             SettingsRow(

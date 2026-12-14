@@ -47,7 +47,10 @@
         lastRecoveryAt: 0,
         reconnectAttempts: 0,
         reconnecting: false,
-        fatalError: false
+        fatalError: false,
+        hls: null,
+        hlsMediaRecoveries: 0,
+        hlsNetRecoveries: 0
     };
 
     function el(id) { return document.getElementById(id); }
@@ -419,9 +422,19 @@
         if (state.statusTimer) { clearInterval(state.statusTimer); state.statusTimer = null; }
     }
 
+    function destroyHls() {
+        if (state.hls) {
+            try { state.hls.destroy(); } catch (e) {}
+            state.hls = null;
+        }
+        state.hlsMediaRecoveries = 0;
+        state.hlsNetRecoveries = 0;
+    }
+
     function playUrl(hlsUrl, statusLabel) {
         var video = el('video-element');
         if (!video) return;
+        destroyHls();
         state.lastProgressAt = Date.now();
         state.lastDecodedFrames = -1;
         state.lastVideoTime = -1;
@@ -434,6 +447,63 @@
             video.load();
         } catch (e) {}
 
+        // Prefer hls.js over MSE on webOS 4.0–25: supports BOTH Twitch's new HLS v6 fMP4
+        // (#EXT-X-MAP .mp4 streams like summit1g/xqc) AND classic HLS v3 .ts streams!
+        // enableWorker: false avoids file:// blob-Worker restrictions on LG webOS.
+        if (global.Hls && global.Hls.isSupported()) {
+            var HlsCtor = global.Hls;
+            var hls = new HlsCtor({
+                enableWorker: false,
+                lowLatencyMode: false,
+                backBufferLength: 30,
+                maxBufferLength: 20,
+                maxMaxBufferLength: 40,
+                liveSyncDurationCount: 3,
+                liveMaxLatencyDurationCount: 10,
+                manifestLoadingTimeOut: 15000,
+                manifestLoadingMaxRetry: 3,
+                levelLoadingTimeOut: 15000,
+                levelLoadingMaxRetry: 4,
+                fragLoadingTimeOut: 15000,
+                fragLoadingMaxRetry: 4,
+                startLevel: -1
+            });
+            state.hls = hls;
+            hls.on(HlsCtor.Events.MANIFEST_PARSED, function () {
+                if (state.hls !== hls || !state.open) return;
+                state.lastProgressAt = Date.now();
+                var p = video.play();
+                if (p && typeof p.catch === 'function') p.catch(function () {});
+            });
+            hls.on(HlsCtor.Events.FRAG_LOADED, function () {
+                if (state.hls !== hls) return;
+                state.lastProgressAt = Date.now();
+            });
+            hls.on(HlsCtor.Events.ERROR, function (evt, data) {
+                if (state.hls !== hls || !state.open || !data || !data.fatal) return;
+                var detail = data.details || 'fatal';
+                if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR && state.hlsNetRecoveries < 2) {
+                    state.hlsNetRecoveries++;
+                    hls.startLoad();
+                    return;
+                }
+                if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR && state.hlsMediaRecoveries < 2) {
+                    state.hlsMediaRecoveries++;
+                    hls.recoverMediaError();
+                    return;
+                }
+                if (!state.isVod && !state.offlineError) {
+                    triggerRecovery('video-error', 'E_HLS_' + detail.toUpperCase());
+                } else {
+                    showErrorCode('E_HLS_' + detail.toUpperCase(), 'HLS playback error');
+                }
+            });
+            hls.loadSource(hlsUrl);
+            hls.attachMedia(video);
+            return;
+        }
+
+        // Legacy fallback for webOS 3.5 without MSE
         video.src = hlsUrl;
         video.load();
         var playPromise = video.play();
@@ -853,6 +923,7 @@
         state.isHoldingAd = false;
         stopStatusPolling();
         stopWatchdog();
+        destroyHls();
         if (state.barsTimer) { clearTimeout(state.barsTimer); state.barsTimer = null; }
         global.PureTvChat.disconnect();
 

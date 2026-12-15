@@ -655,10 +655,10 @@
             '<div class="setting-desc">Adjust chat readability from the couch.</div></div>';
         var cBtn = document.createElement('button');
         cBtn.className = 'pill-btn active focusable';
-        var sizeNames = { sm: 'Small', md: 'Medium', lg: 'Large' };
+        var sizeNames = { sm: 'Small', md: 'Medium', lg: 'Large', xl: 'Extra Large' };
         cBtn.textContent = sizeNames[settings.chatSize] || 'Medium';
         cBtn.onclick = function () {
-            var order = ['sm', 'md', 'lg'];
+            var order = ['sm', 'md', 'lg', 'xl'];
             var next = order[(order.indexOf(settings.chatSize) + 1) % order.length];
             settings.chatSize = next;
             saveSettings();

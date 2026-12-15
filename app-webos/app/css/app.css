@@ -916,6 +916,8 @@ html, body {
     flex-direction: column;
     -webkit-flex-shrink: 0;
     flex-shrink: 0;
+    -webkit-transform: translateZ(0);
+    transform: translateZ(0);
 }
 
 .chat-header {
@@ -933,6 +935,28 @@ html, body {
 .chat-title {
     font-size: 22px;
     font-weight: 700;
+}
+
+.chat-header-btn {
+    margin-left: auto;
+    margin-right: 12px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    border: 2px solid rgba(255, 255, 255, 0.24);
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--on-surface);
+    font-family: inherit;
+    font-size: 18px;
+    font-weight: 700;
+    cursor: pointer;
+    outline: none;
+}
+
+.chat-header-btn:hover,
+.chat-header-btn:focus {
+    background: var(--primary);
+    color: var(--on-primary);
+    border-color: var(--primary);
 }
 
 .chat-dot {
@@ -957,6 +981,7 @@ html, body {
 .chat-size-sm { font-size: 17px; line-height: 1.38; }
 .chat-size-md { font-size: 20px; line-height: 1.42; }
 .chat-size-lg { font-size: 24px; line-height: 1.44; }
+.chat-size-xl { font-size: 29px; line-height: 1.44; }
 
 .chat-msg {
     margin-bottom: 10px;

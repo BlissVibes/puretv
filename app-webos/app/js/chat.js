@@ -15,6 +15,8 @@
     var reconnectTimer = null;
     var pingTimer = null;
     var intentionalClose = false;
+    var lastActivityAt = 0;
+    var forceAnon = false;
 
     function container() { return document.getElementById('chat-messages'); }
     function dot() { return document.getElementById('chat-conn-dot'); }
@@ -339,6 +341,13 @@
             if (ws && ws.readyState === 1) ws.send('PONG :tmi.twitch.tv');
             return;
         }
+        // If user OAuth token expired, fall back to anonymous read-only chat immediately
+        if (line.indexOf('NOTICE * :Login authentication failed') !== -1 ||
+            line.indexOf('NOTICE * :Improperly formatted auth') !== -1) {
+            forceAnon = true;
+            if (ws) { try { ws.close(); } catch (e) {} }
+            return;
+        }
         var tags = {};
         var rest = line;
         if (rest.charAt(0) === '@') {
@@ -373,9 +382,10 @@
         }
 
         ws.onopen = function () {
+            lastActivityAt = Date.now();
             setConnected(true);
             ws.send('CAP REQ :twitch.tv/tags twitch.tv/commands');
-            if (auth && auth.token && auth.login) {
+            if (!forceAnon && auth && auth.token && auth.login) {
                 ws.send('PASS oauth:' + auth.token);
                 ws.send('NICK ' + auth.login.toLowerCase());
             } else {
@@ -385,11 +395,18 @@
 
             if (pingTimer) clearInterval(pingTimer);
             pingTimer = setInterval(function () {
-                if (ws && ws.readyState === 1) ws.send('PING :tmi.twitch.tv');
-            }, 60000);
+                if (!ws || ws.readyState !== 1) return;
+                // Detect half-open WebSockets (no PONG or chat traffic for > 50s) and force reconnect
+                if (Date.now() - lastActivityAt > 50000) {
+                    try { ws.close(); } catch (e) {}
+                    return;
+                }
+                ws.send('PING :tmi.twitch.tv');
+            }, 30000);
         };
 
         ws.onmessage = function (ev) {
+            lastActivityAt = Date.now();
             var raw = String(ev.data || '');
             var lines = raw.replace(/\r\n/g, '\n').split('\n');
             for (var i = 0; i < lines.length; i++) {
@@ -446,8 +463,10 @@
         setSize: function (size) {
             var box = container();
             if (!box) return;
-            box.classList.remove('chat-size-sm', 'chat-size-md', 'chat-size-lg');
-            box.classList.add('chat-size-' + (size || 'md'));
+            box.classList.remove('chat-size-sm', 'chat-size-md', 'chat-size-lg', 'chat-size-xl');
+            var s = (size === 'sm' || size === 'md' || size === 'lg' || size === 'xl') ? size : 'md';
+            box.classList.add('chat-size-' + s);
+            if (!paused && !hoverHold) box.scrollTop = box.scrollHeight;
         },
 
         pause: pauseChat,

@@ -26,6 +26,7 @@
         chatOpen: false,
         barsVisible: true,
         qualityModalOpen: false,
+        chatSizeModalOpen: false,
         barsTimer: null,
         statusTimer: null,
         watchdogTimer: null,
@@ -79,9 +80,9 @@
         state.barsVisible = true;
         overlay.classList.remove('bars-hidden');
         if (state.barsTimer) clearTimeout(state.barsTimer);
-        if (autoHide !== false && !state.qualityModalOpen) {
+        if (autoHide !== false && !state.qualityModalOpen && !state.chatSizeModalOpen) {
             state.barsTimer = setTimeout(function () {
-                if (state.open && !state.qualityModalOpen) hideBars();
+                if (state.open && !state.qualityModalOpen && !state.chatSizeModalOpen) hideBars();
             }, 5000);
         }
     }
@@ -650,6 +651,50 @@
         global.PureTvNav.focus(el('btn-quality'));
     }
 
+    var CHAT_SIZE_OPTIONS = [
+        { label: 'Small (17px)', value: 'sm' },
+        { label: 'Medium (20px)', value: 'md' },
+        { label: 'Large (24px)', value: 'lg' },
+        { label: 'Extra Large (29px)', value: 'xl' }
+    ];
+
+    function openChatSizeModal() {
+        var modal = el('chat-size-modal');
+        var list = el('chat-size-list');
+        if (!modal || !list) return;
+        state.chatSizeModalOpen = true;
+        var current = global.PureTvApp.getSetting('chatSize') || 'md';
+        list.innerHTML = '';
+
+        for (var i = 0; i < CHAT_SIZE_OPTIONS.length; i++) {
+            (function (opt) {
+                var btn = document.createElement('button');
+                btn.className = 'player-modal-item focusable' + (current === opt.value ? ' active' : '');
+                btn.textContent = opt.label;
+                btn.onclick = function () {
+                    global.PureTvApp.setSetting('chatSize', opt.value);
+                    global.PureTvChat.setSize(opt.value);
+                    global.PureTvApp.toast('Chat Font: ' + opt.label);
+                    closeChatSizeModal();
+                    showBars(true);
+                };
+                list.appendChild(btn);
+            })(CHAT_SIZE_OPTIONS[i]);
+        }
+
+        modal.classList.remove('hidden');
+        global.PureTvNav.setScope(modal);
+        global.PureTvNav.focusFirst(modal);
+    }
+
+    function closeChatSizeModal() {
+        var modal = el('chat-size-modal');
+        if (modal) modal.classList.add('hidden');
+        state.chatSizeModalOpen = false;
+        global.PureTvNav.setScope(el('player-overlay'));
+        global.PureTvNav.focus(el('btn-chat-size'));
+    }
+
     function handlePlayerKey(code, evt) {
         var K = global.PureTvNav.KEYS;
         if (!state.open) return false;
@@ -660,6 +705,14 @@
                 return true;
             }
             return false; // Let spatial-nav move inside modal
+        }
+
+        if (state.chatSizeModalOpen) {
+            if (code === K.BACK_WEBOS || code === K.ESCAPE || code === K.BACKSPACE) {
+                closeChatSizeModal();
+                return true;
+            }
+            return false;
         }
 
         if (code === K.BACK_WEBOS || code === K.ESCAPE || code === K.BACKSPACE) {
@@ -770,6 +823,10 @@
         el('btn-live-edge').onclick = rejoinLive;
         el('btn-quality').onclick = openQualityModal;
         el('btn-toggle-chat').onclick = toggleChat;
+        var chatSizeBtn = el('btn-chat-size');
+        if (chatSizeBtn) chatSizeBtn.onclick = openChatSizeModal;
+        var chatHeaderFontBtn = el('btn-chat-font-header');
+        if (chatHeaderFontBtn) chatHeaderFontBtn.onclick = openChatSizeModal;
         el('btn-reconnect-mode').onclick = toggleReconnectMode;
         el('btn-low-latency').onclick = function () {
             var nextLL = !global.PureTvApp.getSetting('lowLatency');
@@ -920,6 +977,7 @@
     function closePlayer() {
         state.open = false;
         state.qualityModalOpen = false;
+        state.chatSizeModalOpen = false;
         state.isHoldingAd = false;
         stopStatusPolling();
         stopWatchdog();
@@ -938,6 +996,8 @@
 
         el('player-adblock-pill').classList.remove('hidden');
         el('quality-modal').classList.add('hidden');
+        var csm = el('chat-size-modal');
+        if (csm) csm.classList.add('hidden');
         el('player-overlay').classList.add('hidden');
         global.PureTvNav.setScope(null);
         global.PureTvNav.setKeyHandler(null);

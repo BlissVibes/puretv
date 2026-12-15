@@ -85,6 +85,7 @@
                         <button id="btn-live-edge" class="ctrl-btn focusable" tabindex="0">Catch Up</button>
                         <button id="btn-quality" class="ctrl-btn focusable" tabindex="0">Quality</button>
                         <button id="btn-toggle-chat" class="ctrl-btn focusable" tabindex="0">Chat</button>
+                        <button id="btn-chat-size" class="ctrl-btn focusable" tabindex="0">Chat Font</button>
                         <button id="btn-reconnect-mode" class="ctrl-btn focusable" tabindex="0">Live Sync</button>
                         <button id="btn-low-latency" class="ctrl-btn focusable" tabindex="0">Low Latency</button>
                         <button id="btn-channel-info" class="ctrl-btn focusable" tabindex="0">Channel</button>
@@ -108,6 +109,14 @@
                         <div id="quality-list" class="player-modal-list"></div>
                     </div>
                 </div>
+
+                <!-- Chat Font Size Modal inside Player -->
+                <div id="chat-size-modal" class="player-modal hidden">
+                    <div class="player-modal-box">
+                        <div class="player-modal-title">Chat Font Size</div>
+                        <div id="chat-size-list" class="player-modal-list"></div>
+                    </div>
+                </div>
             </div>
 
             <!-- Side-by-Side Live Chat Panel -->
@@ -115,6 +124,7 @@
                 <div class="chat-header">
                     <span class="chat-title">Stream Chat</span>
                     <span id="chat-paused-badge" class="chat-paused-badge hidden">Paused</span>
+                    <button id="btn-chat-font-header" class="chat-header-btn" title="Chat Font Size">Aa</button>
                     <span id="chat-conn-dot" class="chat-dot"></span>
                 </div>
                 <div id="chat-messages" class="chat-size-md"></div>

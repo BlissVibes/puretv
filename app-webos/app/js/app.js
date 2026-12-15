@@ -174,6 +174,7 @@
                         (s.gameName ? '<div class="card-game">' + escapeHtml(s.gameName) + '</div>' : '') +
                     '</div>';
                 inner.onclick = function () {
+                    if (global.PureTvPlayer && global.PureTvPlayer.isOpen()) return;
                     liveFeedList = streams;
                     global.PureTvPlayer.openLive(s);
                 };

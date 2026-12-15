@@ -47,6 +47,7 @@
 
     function setFocus(el) {
         if (!el) return;
+        if (activeScope && !activeScope.contains(el)) return;
         if (currentFocus && currentFocus !== el) {
             currentFocus.classList.remove('focused');
         }
@@ -161,7 +162,10 @@
         } else if (code === KEYS.ENTER) {
             if (isInput) return;
             e.preventDefault();
-            if (currentFocus && typeof currentFocus.click === 'function') {
+            if (currentFocus &&
+                (!activeScope || activeScope.contains(currentFocus)) &&
+                isVisible(currentFocus) &&
+                typeof currentFocus.click === 'function') {
                 currentFocus.click();
             }
         } else if (code === KEYS.BACK_WEBOS || code === KEYS.ESCAPE || (code === KEYS.BACKSPACE && !isInput)) {

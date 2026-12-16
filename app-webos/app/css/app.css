@@ -917,8 +917,6 @@ html, body {
     flex-direction: column;
     -webkit-flex-shrink: 0;
     flex-shrink: 0;
-    -webkit-transform: translateZ(0);
-    transform: translateZ(0);
 }
 
 .chat-header {

@@ -3,7 +3,9 @@
     'use strict';
 
     var IRC_URL = 'wss://irc-ws.chat.twitch.tv:443';
-    var MAX_MESSAGES = 75;
+    // Keep live chat DOM well under webOS Chromium's 4096px GPU texture limit
+    // (75 messages at Large/XL font hit 6287px+, causing webOS to blank the layer!)
+    var MAX_MESSAGES = 28;
     var DEFAULT_COLORS = [
         '#FF6B6B', '#4ECDC4', '#FFE66D', '#A78BFA', '#60A5FA',
         '#34D399', '#F472B6', '#FB923C', '#2DD4BF', '#C084FC'
@@ -139,7 +141,7 @@
             while (box.childNodes.length > MAX_PAUSED_MESSAGES) box.removeChild(box.firstChild);
             return;
         }
-        while (box.childNodes.length > MAX_MESSAGES) {
+        while (box.childNodes.length > MAX_MESSAGES || (box.childNodes.length > 10 && box.scrollHeight > 2800)) {
             box.removeChild(box.firstChild);
         }
         box.scrollTop = box.scrollHeight;
@@ -261,7 +263,7 @@
 
     // ---- Chat focus mode (paused, scrollable) ---------------------------------
 
-    var MAX_PAUSED_MESSAGES = 400;
+    var MAX_PAUSED_MESSAGES = 120;
     var paused = false;
     var pendingCount = 0;
     var selectedEl = null;
